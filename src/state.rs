@@ -366,6 +366,7 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
     match message {
         Message::Worker(evt) => match *evt {
             WorkerEvent::StreamAdded(s) | WorkerEvent::StreamUpdated(s) => {
+                make_room_for(state, s.id);
                 // A fresh app stream matching a tombstoned row evicts the
                 // ghost (one row, not two) and inherits its slider/route
                 // state so in-session edits beat PipeWire's restore. An
@@ -387,7 +388,6 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
                         .tombstoned
                         .iter()
                         .copied()
-                        .filter(|tid| *tid != s.id)
                         .filter(|tid| {
                             state
                                 .streams
@@ -414,8 +414,6 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
                         state.app_order.remove(&tid);
                     }
                 }
-                // A stream re-emerging under its own id sheds its tombstone.
-                state.tombstoned.remove(&s.id);
                 let new_id = s.id;
                 let kind = s.kind;
                 state.streams.insert(new_id, s);
@@ -1280,6 +1278,29 @@ fn consume_pending_for_stream(state: &mut App, stream_id: u32, out: &mut Vec<Com
     }
 }
 
+/// Move an idle row off node id `id`, which a new stream has been given. Ids
+/// are handed out from the bottom, so the row goes to the top of the range.
+fn make_room_for(state: &mut App, id: u32) {
+    if !state.tombstoned.contains(&id) {
+        return;
+    }
+    let Some(free) = (0..u32::MAX)
+        .rev()
+        .find(|free| !state.streams.contains_key(free))
+    else {
+        return;
+    };
+    state.tombstoned.remove(&id);
+    if let Some(mut row) = state.streams.remove(&id) {
+        row.id = free;
+        state.streams.insert(free, row);
+        state.tombstoned.insert(free);
+    }
+    if let Some(seq) = state.app_order.remove(&id) {
+        state.app_order.insert(free, seq);
+    }
+}
+
 /// Whether stream `id` is live and already known to belong to app `key`.
 fn is_playing(state: &App, id: u32, key: &str) -> bool {
     !state.tombstoned.contains(&id)
@@ -1458,6 +1479,81 @@ mod tests {
         assert!(!state.streams.contains_key(&10));
         assert!(!state.tombstoned.contains(&10));
         assert!(state.streams.contains_key(&11));
+    }
+
+    /// PipeWire hands a closed stream's id to whatever comes next. The idle row
+    /// is not that newcomer, so it stays, along with its place in the strip.
+    #[test]
+    fn an_idle_row_survives_its_id_going_to_something_else() {
+        let mut newcomer_app = app_stream(10);
+        newcomer_app.binary = Some("mpv".into());
+        let mut ping = app_stream(10);
+        ping.binary = Some("firefox".into());
+        ping.media_role = Some("Notification".into());
+
+        for newcomer in [newcomer_app, ping, sink_stream(10, "alsa_output.usb")] {
+            let what = format!("{:?} {:?}", newcomer.kind, newcomer.media_role);
+            let mut state = boot_state();
+            let mut firefox = app_stream(10);
+            firefox.binary = Some("firefox".into());
+            for event in [
+                WorkerEvent::StreamAdded(firefox),
+                WorkerEvent::StreamRemoved(10),
+            ] {
+                update(&mut state, Message::Worker(Box::new(event)));
+            }
+            update(&mut state, Message::VolumeChanged(10, 0.5));
+            let placed = state.app_order[&10];
+
+            update(
+                &mut state,
+                Message::Worker(Box::new(WorkerEvent::StreamAdded(newcomer.clone()))),
+            );
+
+            assert_eq!(state.streams[&10], newcomer, "{what}");
+            assert!(!state.tombstoned.contains(&10), "{what}");
+            let idle: Vec<u32> = state.tombstoned.iter().copied().collect();
+            let [idle] = idle[..] else {
+                panic!("{what}: one idle row, not {idle:?}");
+            };
+            let row = &state.streams[&idle];
+            assert_eq!(row.id, idle, "{what}");
+            assert_eq!(row.binary.as_deref(), Some("firefox"), "{what}");
+            assert!((row.average_volume() - 0.125).abs() < 1e-6, "{what}");
+            assert_eq!(state.app_order.get(&idle), Some(&placed), "{what}");
+        }
+    }
+
+    /// An app can get the very id it had back. It is a new stream all the same,
+    /// so what was set while the row was idle has to reach it.
+    #[test]
+    fn a_stream_given_its_old_id_back_still_inherits() {
+        let mut state = boot_state();
+        let mut firefox = app_stream(10);
+        firefox.binary = Some("firefox".into());
+        for event in [
+            WorkerEvent::StreamAdded(firefox.clone()),
+            WorkerEvent::StreamRemoved(10),
+        ] {
+            update(&mut state, Message::Worker(Box::new(event)));
+        }
+        update(&mut state, Message::VolumeChanged(10, 0.5));
+
+        let commands = commands_for(
+            &mut state,
+            Message::Worker(Box::new(WorkerEvent::StreamAdded(firefox))),
+        );
+
+        assert!(
+            commands.contains(&Command::SetVolume {
+                node_id: 10,
+                volume: 0.125
+            }),
+            "{commands:?}"
+        );
+        assert_eq!(state.streams.len(), 1);
+        assert!(state.tombstoned.is_empty());
+        assert_eq!(state.app_order.len(), 1);
     }
 
     #[test]
