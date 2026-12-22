@@ -87,7 +87,7 @@ pub(crate) fn bind_node(
     devices: DeviceMap,
     default_name: DefaultNodeName,
     default_source_name: DefaultNodeName,
-    core: &CoreRc,
+    meter_core: &CoreRc,
     pool: &Arc<PeakPool>,
     evt_tx: BusSender<Event>,
 ) {
@@ -311,7 +311,7 @@ pub(crate) fn bind_node(
 
     // Capture stream for the level meter (props adjusted per kind).
     let monitor = start_monitor_stream(
-        core,
+        meter_core,
         node_id,
         kind,
         object_serial.as_deref(),

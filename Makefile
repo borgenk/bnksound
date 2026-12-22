@@ -3,7 +3,7 @@
 	build-native build-native-release run-native \
 	build-gtk build-gtk-release run-gtk test-matrix tables perf perf-save frame \
 	screenshot test-install test-abi \
-	test-compositor flatpak
+	test-compositor test-pipewire flatpak
 
 APP_NAME := bnksound
 APP_ID := io.github.borgenk.BnkSound
@@ -98,6 +98,13 @@ test-abi:
 # cage. Ignored by default, and serial, since every test boots a compositor.
 test-compositor:
 	cargo test --features dev --test compositor -- --ignored --test-threads=1
+
+# The worker against a private PipeWire and session manager. Ignored by default,
+# for the machines without them. Built with AddressSanitizer, since the C
+# objects behind a stream have to be freed in order.
+test-pipewire:
+	RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 \
+		cargo test --target-dir target/asan --test pipewire -- --ignored
 
 # Install the release binary, desktop entry, and icons under ~/.local, the same
 # per-user location install.sh uses. Either variant installs as bnksound.

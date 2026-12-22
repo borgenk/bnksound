@@ -30,6 +30,8 @@ use std::thread;
 
 use libspa::pod::serialize::GenError;
 use pipewire as pw;
+use pw::context::ContextRc;
+use pw::core::CoreRc;
 use pw::node::{Node, NodeListener};
 use pw::properties::properties;
 use pw::proxy::ProxyListener;
@@ -205,6 +207,19 @@ pub(crate) type DeviceMap = Rc<RefCell<HashMap<u32, device::BoundDevice>>>;
 pub(crate) type DefaultNodeName = Rc<RefCell<Option<String>>>;
 pub(crate) type DefaultMetaSlot = Rc<RefCell<Option<default_meta::DefaultMeta>>>;
 
+fn connect(context: &ContextRc) -> Result<CoreRc> {
+    let properties = properties! {
+        *pw::keys::APP_NAME => "BNK Sound",
+        *pw::keys::MEDIA_CATEGORY => "Manager",
+    };
+    context
+        .connect_rc(Some(properties))
+        .map_err(|source| Error::PwInit {
+            stage: "connect Core",
+            source,
+        })
+}
+
 fn run(
     cmd_rx: pw::channel::Receiver<Command>,
     evt_tx: BusSender<Event>,
@@ -216,21 +231,18 @@ fn run(
         stage: "create MainLoop",
         source,
     })?;
-    let context =
-        pw::context::ContextRc::new(&main_loop, None).map_err(|source| Error::PwInit {
-            stage: "create Context",
-            source,
-        })?;
-    let core_properties = properties! {
-        *pw::keys::APP_NAME => "BNK Sound",
-        *pw::keys::MEDIA_CATEGORY => "Manager",
-    };
-    let core = context
-        .connect_rc(Some(core_properties))
-        .map_err(|source| Error::PwInit {
-            stage: "connect Core",
-            source,
-        })?;
+    let context = ContextRc::new(&main_loop, None).map_err(|source| Error::PwInit {
+        stage: "create Context",
+        source,
+    })?;
+    // One connection follows the graph and one owns the meters' streams. The
+    // server stops reading a client while it waits for another to answer on its
+    // behalf. When the session manager starts, it configures the meters while
+    // the worker binds the metadata it provides. On one connection each would be
+    // waiting for the other, unread, and nothing on the desktop could be linked
+    // until one of them quit.
+    let core = connect(&context)?;
+    let meter_core = connect(&context)?;
     let registry = core.get_registry_rc().map_err(|source| Error::PwInit {
         stage: "get Registry",
         source,
@@ -297,7 +309,7 @@ fn run(
                     Rc::clone(&devices_for_global),
                     Rc::clone(&default_name_for_global),
                     Rc::clone(&default_source_name_for_global),
-                    &core_for_global,
+                    &meter_core,
                     &pool_for_global,
                     evt_for_global.clone(),
                 ),
