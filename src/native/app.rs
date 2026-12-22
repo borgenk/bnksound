@@ -78,6 +78,36 @@ enum Owed {
     All,
 }
 
+/// Objects we destroyed that the compositor may still have sent a descriptor
+/// to. Descriptors arrive in one queue shared by every object, so one that is
+/// left there goes to the next event that asks for its own.
+#[derive(Default)]
+struct Retired {
+    /// Each object with the opcode of its event that carries a descriptor.
+    objects: Vec<(u32, u16)>,
+}
+
+impl Retired {
+    fn add(&mut self, object: u32, fd_event: u16) {
+        self.objects.push((object, fd_event));
+    }
+
+    /// The compositor confirmed the deletion: nothing more comes for the
+    /// object, and its id may name another one next.
+    fn forget(&mut self, object: u32) {
+        self.objects.retain(|(id, _)| *id != object);
+    }
+
+    /// Whether an event for a destroyed object carries a descriptor. None when
+    /// the object is not one of these.
+    fn receive(&self, object: u32, opcode: u16) -> Option<bool> {
+        self.objects
+            .iter()
+            .find(|(id, _)| *id == object)
+            .map(|(_, fd_event)| *fd_event == opcode)
+    }
+}
+
 /// Running totals of what the exchange with the compositor produced. Read by
 /// [`App::facts`] and nothing else.
 #[derive(Clone, Copy, Default)]
@@ -127,6 +157,7 @@ pub struct App {
     /// Ids the compositor has deleted, free to reuse. Every frame takes a
     /// callback object, so without these the ids would count up forever.
     free_ids: Vec<u32>,
+    retired: Retired,
 
     // Bound globals.
     registry: u32,
@@ -283,6 +314,7 @@ impl App {
             conn,
             next_id: 2,
             free_ids: Vec::new(),
+            retired: Retired::default(),
             registry: 0,
             compositor: 0,
             shm: 0,
@@ -529,6 +561,12 @@ impl App {
 
     /// Dispatch one Wayland event.
     fn handle(&mut self, msg: &Message) -> io::Result<()> {
+        if let Some(carries_fd) = self.retired.receive(msg.object, msg.opcode) {
+            if carries_fd {
+                drop(self.conn.take_fd());
+            }
+            return Ok(());
+        }
         let mut r = msg.reader();
         match (msg.object, msg.opcode) {
             (WL_DISPLAY, evt::DISPLAY_ERROR) => {
@@ -543,6 +581,7 @@ impl App {
                 // Ids from SERVER_ID_BASE up are the compositor's to hand out.
                 let id = r.u32().unwrap_or(0);
                 if id != 0 && id < SERVER_ID_BASE {
+                    self.retired.forget(id);
                     self.free_ids.push(id);
                 }
             }
@@ -786,9 +825,7 @@ impl App {
             (_, evt::DATA_SOURCE_CANCELLED)
                 if self.data_source != 0 && msg.object == self.data_source =>
             {
-                let src = self.data_source;
-                self.send(src, req::DATA_SOURCE_DESTROY, &[]);
-                self.data_source = 0;
+                self.destroy_data_source();
             }
             (_, evt::KEYBOARD_REPEAT_INFO) if msg.object == self.keyboard => {
                 let rate = r.i32().unwrap_or(0);
@@ -1346,10 +1383,7 @@ impl App {
         if self.data_device == 0 || self.data_device_mgr == 0 {
             return;
         }
-        if self.data_source != 0 {
-            let old = self.data_source;
-            self.send(old, req::DATA_SOURCE_DESTROY, &[]);
-        }
+        self.destroy_data_source();
         self.clipboard_text = text;
         self.data_source = self.new_id();
         let (mgr, src, dev, serial) = (
@@ -1370,6 +1404,15 @@ impl App {
             &[Arg::Object(src), Arg::Uint(serial)],
         );
         let _ = self.flush();
+    }
+
+    /// Give up the selection source, if we own one.
+    fn destroy_data_source(&mut self) {
+        let source = std::mem::take(&mut self.data_source);
+        if source != 0 {
+            self.send(source, req::DATA_SOURCE_DESTROY, &[]);
+            self.retired.add(source, evt::DATA_SOURCE_SEND);
+        }
     }
 
     /// Read the current selection as text, if the clipboard holds any.
@@ -2077,6 +2120,22 @@ mod tests {
     fn asking_for_client_chrome_negotiates_nothing() {
         assert_eq!(initial_chrome(Decorations::Client, true), Chrome::Client);
         assert_eq!(initial_chrome(Decorations::Client, false), Chrome::Client);
+    }
+
+    /// A paste that crossed our destroy on the wire still brings its pipe, and
+    /// the id is an ordinary one again once the compositor has let go of it.
+    #[test]
+    fn a_destroyed_object_still_gives_up_the_descriptor_sent_to_it() {
+        let mut retired = Retired::default();
+        assert_eq!(retired.receive(7, evt::DATA_SOURCE_SEND), None);
+
+        retired.add(7, evt::DATA_SOURCE_SEND);
+        assert_eq!(retired.receive(7, evt::DATA_SOURCE_SEND), Some(true));
+        assert_eq!(retired.receive(7, evt::DATA_SOURCE_CANCELLED), Some(false));
+        assert_eq!(retired.receive(8, evt::DATA_SOURCE_SEND), None);
+
+        retired.forget(7);
+        assert_eq!(retired.receive(7, evt::DATA_SOURCE_SEND), None);
     }
 
     #[test]
