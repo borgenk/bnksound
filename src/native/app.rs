@@ -843,16 +843,7 @@ impl App {
                 self.ptr_y = r.fixed().unwrap_or(0.0);
                 self.pointer_event(PointerAction::Motion);
             }
-            (_, evt::POINTER_LEAVE) if msg.object == self.pointer => {
-                // Park the pointer outside the window so the hover, the knob's
-                // ring, and anything else keyed off it clear through the same
-                // path a motion into empty space takes. The cursor is the
-                // compositor's again from here, so nothing is set on it.
-                self.pointer_inside = false;
-                self.ptr_x = -1.0;
-                self.ptr_y = -1.0;
-                self.pointer_event(PointerAction::Motion);
-            }
+            (_, evt::POINTER_LEAVE) if msg.object == self.pointer => self.pointer_left(),
             (_, evt::POINTER_BUTTON) if msg.object == self.pointer => {
                 // Moving, resizing, and the clipboard all have to quote a recent
                 // input serial, so track the freshest one from either device.
@@ -1018,6 +1009,15 @@ impl App {
             let (seat, kb) = (self.seat, self.keyboard);
             self.send(seat, req::SEAT_GET_KEYBOARD, &[Arg::NewId(kb)]);
         }
+    }
+
+    /// The pointer is off the window. The cursor is the compositor's again from
+    /// here, so nothing is set on it.
+    fn pointer_left(&mut self) {
+        self.pointer_inside = false;
+        self.ptr_x = -1.0;
+        self.ptr_y = -1.0;
+        self.pointer_event(PointerAction::Leave);
     }
 
     /// Project the current frame's geometry, in logical pixels.

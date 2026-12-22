@@ -120,6 +120,8 @@ pub enum MouseButton {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PointerAction {
     Motion,
+    /// The pointer is no longer over the window. The position means nothing.
+    Leave,
     Press(MouseButton),
     Release(MouseButton),
     /// Wheel or touchpad scroll, in logical pixels. Positive dy scrolls down.
@@ -386,6 +388,15 @@ pub fn on_pointer(
                     }
                 }
                 Some(Drag::ProfileReorder(_)) | None => {}
+            }
+        }
+        // A held button keeps the pointer on the window wherever it goes, so
+        // leaving means the button is gone too and no release will follow.
+        PointerAction::Leave => {
+            let lit = ui.hover.take().is_some() | ui.knob_hover.take().is_some();
+            let held = ui.drag.take().is_some() | ui.pressed.take().is_some();
+            if lit || held {
+                ui.dirty.mark_full();
             }
         }
         PointerAction::Press(MouseButton::Left) => {
@@ -1111,7 +1122,7 @@ mod tests {
         assert!(ui.hover.is_some());
         assert!(ui.knob_hover.is_some());
 
-        pointer_at(&mut ui, &layout, &snap, PointerAction::Motion, -1, -1, 1);
+        pointer_at(&mut ui, &layout, &snap, PointerAction::Leave, -1, -1, 1);
         assert_eq!(ui.hover, None, "nothing is hovered once the pointer is out");
         assert_eq!(ui.knob_hover, None, "and no knob keeps its ring");
         assert_eq!(ui.lit_knob(), None);
@@ -1149,6 +1160,37 @@ mod tests {
             Some(RowId::Sink(1)),
             "the grab holds the ring even off the knob",
         );
+    }
+
+    /// Losing the pointer mid-drag leaves the volume where it was, and the
+    /// pointer coming back with no button held does not pick the drag up.
+    #[test]
+    fn losing_the_pointer_mid_drag_ends_the_drag_where_it_was() {
+        let (mut ui, layout, snap) = scene();
+        let track = layout
+            .columns
+            .iter()
+            .find(|c| c.id == RowId::Sink(1))
+            .expect("sink column")
+            .slider
+            .track;
+        let (x, y) = (track.x + track.w / 2, track.y + track.h / 2);
+        assert_eq!(press_at(&mut ui, &layout, &snap, x, y).len(), 1);
+
+        let msgs = pointer_at(&mut ui, &layout, &snap, PointerAction::Leave, -1, -1, 1);
+        assert!(msgs.is_empty(), "leaving moved something: {msgs:?}");
+        assert!(ui.drag.is_none());
+
+        let msgs = pointer_at(
+            &mut ui,
+            &layout,
+            &snap,
+            PointerAction::Motion,
+            x,
+            track.y,
+            2,
+        );
+        assert!(msgs.is_empty(), "coming back moved something: {msgs:?}");
     }
 
     #[test]

@@ -214,15 +214,13 @@ pub fn attach_controllers(
         });
     }
     {
-        // Leaving the widget parks the pointer far outside it, which clears the
-        // hover the same way a motion to empty space would.
         let on_input = Rc::clone(&on_input);
         motion.connect_leave(move |_| {
             on_input(Input::Pointer(
                 PointerEvent {
                     x: -1.0,
                     y: -1.0,
-                    action: PointerAction::Motion,
+                    action: PointerAction::Leave,
                 },
                 0,
             ));
