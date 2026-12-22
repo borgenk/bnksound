@@ -137,7 +137,8 @@ pub enum Event {
     StreamAdded(Stream),
     StreamUpdated(Stream),
     StreamRemoved(u32),
-    /// PipeWire answered, and its streams follow.
+    /// PipeWire answers again after a [`Event::Disconnected`], and its streams
+    /// follow.
     Connected,
     /// PipeWire cannot be reached, and none of its streams can. The worker
     /// keeps trying.
@@ -413,12 +414,13 @@ impl Graph {
 struct Connection {
     _registry_listener: pw::registry::Listener,
     _registry: RegistryRc,
-    _core_listeners: [pw::core::Listener; 2],
+    _core_listeners: [pw::core::Listener; 3],
     _cores: [CoreRc; 2],
 }
 
 impl Connection {
-    /// Connect and start filling `graph`. The loop quits when the connection
+    /// Connect and start filling `graph`. `on_answer` runs when PipeWire
+    /// answers, ahead of its first global. The loop quits when the connection
     /// is lost.
     fn open(
         main_loop: &MainLoopRc,
@@ -426,10 +428,17 @@ impl Connection {
         graph: &Graph,
         pool: &Arc<PeakPool>,
         evt_tx: &BusSender<Event>,
+        on_answer: impl Fn() + 'static,
     ) -> Result<Connection> {
         let core = connect(context)?;
         let meter_core = connect(context)?;
-        let core_listeners = [&core, &meter_core].map(|core| quit_when_lost(core, main_loop));
+        let core_listeners = [
+            core.add_listener_local()
+                .info(move |_| on_answer())
+                .register(),
+            quit_when_lost(&core, main_loop),
+            quit_when_lost(&meter_core, main_loop),
+        ];
         let registry = core.get_registry_rc().map_err(|source| Error::PwInit {
             stage: "get Registry",
             source,
@@ -484,11 +493,12 @@ fn quit_when_lost(core: &CoreRc, main_loop: &MainLoopRc) -> pw::core::Listener {
     let main_loop = main_loop.downgrade();
     core.add_listener_local()
         .error(move |id, _seq, res, _message| {
-            // A broken pipe on the core is the connection itself. Any other
-            // error is about one request and leaves it standing.
+            // Errors about one request name its object. Those about the core
+            // mean that nothing more will be read from the connection, apart
+            // from a request that crossed with the removal of its object.
             let code = io::Error::from_raw_os_error(-res).kind();
             if id == PW_ID_CORE
-                && code == io::ErrorKind::BrokenPipe
+                && code != io::ErrorKind::NotFound
                 && let Some(main_loop) = main_loop.upgrade()
             {
                 main_loop.quit();
@@ -500,6 +510,10 @@ fn quit_when_lost(core: &CoreRc, main_loop: &MainLoopRc) -> pw::core::Listener {
 /// Pause between two attempts to reach PipeWire. A restart is over well within
 /// it, and a failed attempt costs one connect call.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// How long PipeWire gets to answer a new connection before it counts as
+/// missing. Its socket can be there without anything reading from it.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn run(
     cmd_rx: pw::channel::Receiver<Command>,
@@ -537,40 +551,62 @@ fn run(
             }
         }
     });
-    let retry = main_loop.loop_().add_timer({
+    // Whether the connection at hand has been answered, and whether the outage
+    // before it was reported. The attempts within one have nothing new to say.
+    let answered = Rc::new(Cell::new(false));
+    let offline = Rc::new(Cell::new(false));
+
+    // Ends the wait for the next attempt, or the one for an answer.
+    let timer = main_loop.loop_().add_timer({
         let main_loop = main_loop.downgrade();
+        let answered = Rc::clone(&answered);
         move |_| {
-            if let Some(main_loop) = main_loop.upgrade() {
+            if !answered.get()
+                && let Some(main_loop) = main_loop.upgrade()
+            {
                 main_loop.quit();
             }
         }
     });
+    let run_with_timer = |time: Duration| -> Result<()> {
+        timer
+            .update_timer(Some(time), None)
+            .into_result()
+            .map_err(|source| Error::PwInit {
+                stage: "arm the timer",
+                source: pw::Error::SpaError(source),
+            })?;
+        main_loop.run();
+        Ok(())
+    };
 
-    let mut told = false;
     while !shutdown.get() {
-        if let Ok(connection) = Connection::open(&main_loop, &context, &graph, &pool, &evt_tx) {
-            let _ = evt_tx.send(Event::Connected);
-            told = false;
-            main_loop.run();
+        let on_answer = {
+            let answered = Rc::clone(&answered);
+            let offline = Rc::clone(&offline);
+            let evt_tx = evt_tx.clone();
+            move || {
+                answered.set(true);
+                if offline.replace(false) {
+                    let _ = evt_tx.send(Event::Connected);
+                }
+            }
+        };
+        if let Ok(connection) =
+            Connection::open(&main_loop, &context, &graph, &pool, &evt_tx, on_answer)
+        {
+            run_with_timer(ANSWER_TIMEOUT)?;
+            answered.set(false);
             graph.clear();
             drop(connection);
         }
         if shutdown.get() {
             break;
         }
-        // Once per outage. The attempts that follow have nothing new to say.
-        if !told {
-            told = true;
+        if !offline.replace(true) {
             let _ = evt_tx.send(Event::Disconnected);
         }
-        retry
-            .update_timer(Some(RETRY_DELAY), None)
-            .into_result()
-            .map_err(|source| Error::PwInit {
-                stage: "arm the retry timer",
-                source: pw::Error::SpaError(source),
-            })?;
-        main_loop.run();
+        run_with_timer(RETRY_DELAY)?;
     }
 
     Ok(())

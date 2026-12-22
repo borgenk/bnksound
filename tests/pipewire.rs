@@ -9,6 +9,8 @@
 //! failing cargo test. Run them with make test-pipewire.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::Arc;
@@ -361,4 +363,80 @@ fn a_pin_is_back_after_a_restart() {
         mixer.follow("pin on the app that came back", |_| pinned());
         mixer.worker.send(Command::Shutdown);
     });
+}
+
+/// The next of the worker's connections to a socket the test listens on.
+fn accept(socket: &UnixListener) -> UnixStream {
+    let mut accepted = None;
+    wait_until("connection from the worker", || {
+        accepted = socket.accept().ok();
+        accepted.is_some()
+    });
+    accepted.unwrap().0
+}
+
+/// A daemon that drops a client while the two are talking resets the
+/// connection, which looks different from hanging up on a quiet one. Losing
+/// either of the worker's two has to bring it back with new ones.
+#[test]
+#[ignore = "needs pipewire and wireplumber; run with make test-pipewire"]
+fn a_connection_that_is_reset_is_made_again() {
+    Session::run("a_connection_that_is_reset_is_made_again", |session| {
+        let socket = UnixListener::bind(session.0.join("pipewire-0")).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let (worker, _events, _pool) = worker();
+        // A message for an object the worker does not have, which it skips.
+        let message = [999_u32, 8, 0, 0, 0, 14].map(u32::to_ne_bytes).concat();
+        let burst = message.repeat(200);
+
+        for lost in [0, 1, 0, 1] {
+            let mut pair = vec![accept(&socket), accept(&socket)];
+            let mut reset = pair.remove(lost);
+            let talking = Instant::now();
+            while talking.elapsed() < Duration::from_millis(100) {
+                reset.write_all(&burst).unwrap();
+            }
+            drop(reset);
+
+            // Sooner than it would give up on a daemon that says nothing.
+            let gone = Instant::now();
+            let again = accept(&socket);
+            assert!(
+                gone.elapsed() < Duration::from_secs(3),
+                "took {:?}",
+                gone.elapsed()
+            );
+            // Hang up on this pair, so that the next one starts afresh.
+            drop((again, accept(&socket), pair));
+        }
+        worker.send(Command::Shutdown);
+    });
+}
+
+/// The socket can be there before the daemon answers on it, and after the
+/// daemon has died. The window has to say so, not show an empty mixer.
+#[test]
+#[ignore = "needs pipewire and wireplumber; run with make test-pipewire"]
+fn a_daemon_that_does_not_answer_counts_as_missing() {
+    Session::run(
+        "a_daemon_that_does_not_answer_counts_as_missing",
+        |session| {
+            let silent = UnixListener::bind(session.0.join("pipewire-0")).unwrap();
+            let mut mixer = Mixer::new();
+            mixer.follow("word that PipeWire does not answer", |m| m.app.offline);
+
+            // It connects again and again, which is not an answer either.
+            for _ in 0..2 {
+                drop((accept(&silent), accept(&silent)));
+            }
+            mixer.follow("nothing", |_| true);
+            assert!(mixer.app.offline);
+
+            drop(silent);
+            let _pipewire = session.pipewire();
+            mixer.follow("sink", |m| m.sink().is_some());
+            assert!(!mixer.app.offline);
+            mixer.worker.send(Command::Shutdown);
+        },
+    );
 }
