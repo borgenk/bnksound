@@ -50,9 +50,12 @@ pub mod req {
     pub const DATA_OFFER_RECEIVE: u16 = 1;
     pub const DATA_OFFER_DESTROY: u16 = 2;
     pub const CURSOR_SHAPE_MANAGER_GET_POINTER: u16 = 1;
+    pub const CURSOR_SHAPE_DEVICE_DESTROY: u16 = 0;
     pub const CURSOR_SHAPE_DEVICE_SET_SHAPE: u16 = 1;
     pub const SEAT_GET_POINTER: u16 = 0;
     pub const SEAT_GET_KEYBOARD: u16 = 1;
+    pub const POINTER_RELEASE: u16 = 1;
+    pub const KEYBOARD_RELEASE: u16 = 0;
     pub const ACTIVATION_GET_TOKEN: u16 = 1;
     pub const ACTIVATION_ACTIVATE: u16 = 2;
     pub const ACTIVATION_TOKEN_SET_APP_ID: u16 = 1;

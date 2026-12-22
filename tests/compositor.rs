@@ -351,6 +351,44 @@ fn an_idle_window_stops_waking() {
     );
 }
 
+// --- Input ------------------------------------------------------------------
+
+#[test]
+#[ignore = "needs a compositor; run with make test-compositor"]
+fn a_mouse_that_goes_and_comes_back_still_reaches_the_window() {
+    // What a KVM switch does: everything goes, then the keyboard is back before
+    // the mouse is. For that moment the seat has no pointer, and the object the
+    // window made from the first one hears nothing from the second.
+    let rig = Rig::new("replug");
+    let mut labwc = rig.start_wlroots(Compositor::Labwc, &rig.probe_command(HOST_MS));
+    let display = rig.await_marker();
+    rig.await_lock(&display);
+    let pause = || std::thread::sleep(Duration::from_millis(300));
+    let (x, y) = (OUTPUT.0 / 2, OUTPUT.1 / 2);
+    pause();
+
+    let mut mouse = Mouse::plug(&display);
+    mouse.move_to(x, y);
+    pause();
+    drop(mouse);
+    pause();
+    let _keyboard = plug_keyboard(&display);
+    pause();
+    let mut mouse = Mouse::plug(&display);
+    mouse.move_to(x + 10, y);
+
+    let (stdout, _) = wait_for(&mut labwc, Duration::from_millis(HOST_MS) + GRACE);
+    rig.unlink_lock(&display);
+    let report = Report::parse(&stdout, &rig.log_tail());
+
+    assert_eq!(report.end(), "ok", "the run did not finish: {report}");
+    assert_eq!(
+        report.count("pointer_enters"),
+        2,
+        "the window heard from the mouse both times: {report}"
+    );
+}
+
 // --- Window states ----------------------------------------------------------
 
 #[test]
@@ -1128,22 +1166,10 @@ mod wlr {
 /// current state, enable every head (one left out of a configuration is one
 /// turned off), set the scale, and apply.
 fn set_output_scale(display: &str, scale: f64) {
-    let mut conn =
-        Connection::connect_at(&runtime_dir().join(display)).expect("connect to the compositor");
-    let mut next_id = 2;
+    let (mut conn, [manager], mut next_id) =
+        connect_and_bind(display, [(wlr::MANAGER, wlr::MANAGER_VERSION)]);
 
-    let registry = take(&mut next_id);
-    encode(
-        conn.out(),
-        WL_DISPLAY,
-        req::DISPLAY_GET_REGISTRY,
-        &[Arg::NewId(registry)],
-    );
-    conn.flush(None).expect("ask for the registry");
-
-    // Bind the manager as soon as it is announced, then take heads until the
-    // manager says that is all of them.
-    let mut manager = 0;
+    // Take heads until the manager says that is all of them.
     let mut heads = Vec::new();
     let mut serial = None;
     let mut msg = Message::default();
@@ -1153,45 +1179,20 @@ fn set_output_scale(display: &str, scale: f64) {
             Instant::now() < deadline,
             "{display} never finished announcing its outputs"
         );
-        assert!(conn.fill().expect("read from the compositor"), "closed");
         while conn.next_message(&mut msg) {
             let mut r = msg.reader();
             match (msg.object, msg.opcode) {
-                (obj, evt::REGISTRY_GLOBAL) if obj == registry => {
-                    let name = r.u32().unwrap_or(0);
-                    let interface = r.string().unwrap_or_default();
-                    let version = r.u32().unwrap_or(1);
-                    if interface == wlr::MANAGER {
-                        manager = take(&mut next_id);
-                        encode(
-                            conn.out(),
-                            registry,
-                            req::REGISTRY_BIND,
-                            &[
-                                Arg::Uint(name),
-                                Arg::Bind {
-                                    interface: wlr::MANAGER,
-                                    version: version.min(wlr::MANAGER_VERSION),
-                                    new_id: manager,
-                                },
-                            ],
-                        );
-                    }
-                }
-                (obj, wlr::HEAD) if obj == manager && manager != 0 => {
-                    heads.push(r.u32().unwrap_or(0));
-                }
-                (obj, wlr::DONE) if obj == manager && manager != 0 => {
-                    serial = Some(r.u32().unwrap_or(0));
-                }
+                (obj, wlr::HEAD) if obj == manager => heads.push(r.u32().unwrap_or(0)),
+                (obj, wlr::DONE) if obj == manager => serial = Some(r.u32().unwrap_or(0)),
                 _ => {}
             }
         }
-        conn.flush(None).expect("flush the bind");
-        settle();
+        if serial.is_none() {
+            settle();
+            assert!(conn.fill().expect("read from the compositor"), "closed");
+        }
     }
 
-    assert_ne!(manager, 0, "{display} offers no {}", wlr::MANAGER);
     assert!(!heads.is_empty(), "{display} reported no outputs");
     let serial = serial.unwrap_or_default();
 
@@ -1242,6 +1243,148 @@ fn set_output_scale(display: &str, scale: f64) {
             }
         }
         settle();
+    }
+}
+
+/// Connect to `display` as a client of the test's own and bind each global in
+/// `wanted`, at the version named or whatever lower one is offered. Returns the
+/// bound objects in the same order, and the next free id.
+fn connect_and_bind<const N: usize>(
+    display: &str,
+    wanted: [(&str, u32); N],
+) -> (Connection, [u32; N], u32) {
+    let mut conn =
+        Connection::connect_at(&runtime_dir().join(display)).expect("connect to the compositor");
+    let mut next_id = 2;
+    let registry = take(&mut next_id);
+    encode(
+        conn.out(),
+        WL_DISPLAY,
+        req::DISPLAY_GET_REGISTRY,
+        &[Arg::NewId(registry)],
+    );
+    conn.flush(None).expect("ask for the registry");
+
+    let mut bound = [0; N];
+    let mut msg = Message::default();
+    let deadline = Instant::now() + STARTUP;
+    while bound.contains(&0) {
+        assert!(
+            Instant::now() < deadline,
+            "{display} does not offer all of {wanted:?}"
+        );
+        assert!(conn.fill().expect("read from the compositor"), "closed");
+        while conn.next_message(&mut msg) {
+            if (msg.object, msg.opcode) != (registry, evt::REGISTRY_GLOBAL) {
+                continue;
+            }
+            let mut r = msg.reader();
+            let name = r.u32().unwrap_or(0);
+            let offered = r.string().unwrap_or_default();
+            let Some(i) = wanted.iter().position(|(want, _)| *want == offered) else {
+                continue;
+            };
+            bound[i] = take(&mut next_id);
+            encode(
+                conn.out(),
+                registry,
+                req::REGISTRY_BIND,
+                &[
+                    Arg::Uint(name),
+                    Arg::Bind {
+                        interface: wanted[i].0,
+                        version: r.u32().unwrap_or(1).min(wanted[i].1),
+                        new_id: bound[i],
+                    },
+                ],
+            );
+        }
+        settle();
+    }
+    conn.flush(None).expect("flush the binds");
+    (conn, bound, next_id)
+}
+
+/// wlr-virtual-pointer-unstable-v1, as much of it as moving a mouse needs.
+mod virtual_pointer {
+    pub const MANAGER: &str = "zwlr_virtual_pointer_manager_v1";
+    pub const MANAGER_VERSION: u32 = 1;
+    /// Manager request.
+    pub const CREATE: u16 = 0;
+    /// Pointer requests.
+    pub const MOTION_ABSOLUTE: u16 = 1;
+    pub const FRAME: u16 = 4;
+}
+
+/// virtual-keyboard-unstable-v1, as much of it as having a keyboard needs.
+mod virtual_keyboard {
+    pub const MANAGER: &str = "zwp_virtual_keyboard_manager_v1";
+    pub const MANAGER_VERSION: u32 = 1;
+    /// Manager request.
+    pub const CREATE: u16 = 0;
+}
+
+/// Plug in a keyboard that never types. It goes when the connection does.
+fn plug_keyboard(display: &str) -> Connection {
+    let (mut conn, [manager, seat], mut next_id) = connect_and_bind(
+        display,
+        [
+            (virtual_keyboard::MANAGER, virtual_keyboard::MANAGER_VERSION),
+            ("wl_seat", 1),
+        ],
+    );
+    let keyboard = take(&mut next_id);
+    encode(
+        conn.out(),
+        manager,
+        virtual_keyboard::CREATE,
+        &[Arg::Object(seat), Arg::NewId(keyboard)],
+    );
+    conn.flush(None).expect("plug the keyboard in");
+    conn
+}
+
+/// A mouse plugged into a compositor for as long as this value lives. The
+/// compositor takes the device away when its connection closes.
+struct Mouse {
+    conn: Connection,
+    pointer: u32,
+}
+
+impl Mouse {
+    fn plug(display: &str) -> Mouse {
+        let (mut conn, [manager], mut next_id) = connect_and_bind(
+            display,
+            [(virtual_pointer::MANAGER, virtual_pointer::MANAGER_VERSION)],
+        );
+        let pointer = take(&mut next_id);
+        // No seat named, which leaves the choice to the compositor.
+        encode(
+            conn.out(),
+            manager,
+            virtual_pointer::CREATE,
+            &[Arg::Object(0), Arg::NewId(pointer)],
+        );
+        conn.flush(None).expect("plug the mouse in");
+        Mouse { conn, pointer }
+    }
+
+    /// Move to a point on the output.
+    fn move_to(&mut self, x: u32, y: u32) {
+        encode(
+            self.conn.out(),
+            self.pointer,
+            virtual_pointer::MOTION_ABSOLUTE,
+            &[
+                Arg::Uint(0),
+                Arg::Uint(x),
+                Arg::Uint(y),
+                Arg::Uint(OUTPUT.0),
+                Arg::Uint(OUTPUT.1),
+            ],
+        );
+        encode(self.conn.out(), self.pointer, virtual_pointer::FRAME, &[]);
+        self.conn.flush(None).expect("move the mouse");
     }
 }
 

@@ -122,6 +122,8 @@ struct Counts {
     tokens: u32,
     /// Later launches that handed themselves over on the lock socket.
     handovers: u32,
+    /// Times the pointer came over the window.
+    pointer_enters: u32,
 }
 
 /// Globals we bind, with the versions we speak.
@@ -838,13 +840,7 @@ impl App {
                 };
                 self.repeat_delay = Duration::from_millis(delay.max(0) as u64);
             }
-            (_, evt::KEYBOARD_LEAVE) if msg.object == self.keyboard => {
-                // Focus left mid-press; drop the held key so it cannot stick.
-                self.held_key = None;
-                if self.shell.ui.rest_caret() {
-                    self.shell.ui.dirty.mark_full();
-                }
-            }
+            (_, evt::KEYBOARD_LEAVE) if msg.object == self.keyboard => self.keyboard_left(),
             (_, evt::KEYBOARD_KEY) if msg.object == self.keyboard => {
                 self.last_serial = r.u32().unwrap_or(self.last_serial);
                 let _time = r.u32();
@@ -875,6 +871,7 @@ impl App {
                 // A client owns its cursor from the moment the pointer enters.
                 self.cursor_shape = 0;
                 self.pointer_inside = true;
+                self.counts.pointer_enters += 1;
                 let _surface = r.u32();
                 self.ptr_x = r.fixed().unwrap_or(0.0);
                 self.ptr_y = r.fixed().unwrap_or(0.0);
@@ -1014,11 +1011,24 @@ impl App {
         self.shell.ui.dirty.mark_full();
     }
 
+    /// Match the pointer and keyboard we hold to the ones the seat has now.
+    ///
+    /// Unplugging the last mouse, or switching it to another machine, takes the
+    /// capability away and leaves our object silent for good. The mouse that
+    /// comes back is only heard through a new one.
     fn bind_seat(&mut self, caps: u32) {
         if debug_enabled() {
             eprintln!("seat capabilities: {caps:#x} (1=pointer, 2=keyboard)");
         }
-        if caps & SEAT_CAP_POINTER != 0 && self.pointer == 0 {
+        let has_pointer = caps & SEAT_CAP_POINTER != 0;
+        let has_keyboard = caps & SEAT_CAP_KEYBOARD != 0;
+        if !has_pointer && self.pointer != 0 {
+            self.release_pointer();
+        }
+        if !has_keyboard && self.keyboard != 0 {
+            self.release_keyboard();
+        }
+        if has_pointer && self.pointer == 0 {
             self.pointer = self.new_id();
             let (seat, ptr) = (self.seat, self.pointer);
             self.send(seat, req::SEAT_GET_POINTER, &[Arg::NewId(ptr)]);
@@ -1041,10 +1051,37 @@ impl App {
                 &[Arg::NewId(dev), Arg::Object(seat)],
             );
         }
-        if caps & SEAT_CAP_KEYBOARD != 0 && self.keyboard == 0 {
+        if has_keyboard && self.keyboard == 0 {
             self.keyboard = self.new_id();
             let (seat, kb) = (self.seat, self.keyboard);
             self.send(seat, req::SEAT_GET_KEYBOARD, &[Arg::NewId(kb)]);
+        }
+    }
+
+    fn release_pointer(&mut self) {
+        let cursor_device = std::mem::take(&mut self.cursor_device);
+        if cursor_device != 0 {
+            self.send(cursor_device, req::CURSOR_SHAPE_DEVICE_DESTROY, &[]);
+        }
+        let pointer = std::mem::take(&mut self.pointer);
+        self.send(pointer, req::POINTER_RELEASE, &[]);
+        // No leave is promised for a pointer that went away over the window.
+        self.pointer_left();
+    }
+
+    fn release_keyboard(&mut self) {
+        let keyboard = std::mem::take(&mut self.keyboard);
+        self.send(keyboard, req::KEYBOARD_RELEASE, &[]);
+        self.retired.add(keyboard, evt::KEYBOARD_KEYMAP);
+        self.keyboard_left();
+    }
+
+    /// Keys go elsewhere from here, or nowhere. The release of a key held now
+    /// is not coming, so it stops repeating.
+    fn keyboard_left(&mut self) {
+        self.held_key = None;
+        if self.shell.ui.rest_caret() {
+            self.shell.ui.dirty.mark_full();
         }
     }
 
@@ -1921,12 +1958,14 @@ impl fmt::Display for Facts {
         )?;
         writeln!(
             f,
-            "probe counts configures={} frames={} callbacks={} tokens={} handovers={}",
+            "probe counts configures={} frames={} callbacks={} tokens={} handovers={} \
+             pointer_enters={}",
             self.counts.configures,
             self.counts.frames,
             self.counts.callbacks,
             self.counts.tokens,
             self.counts.handovers,
+            self.counts.pointer_enters,
         )
     }
 }
@@ -2260,6 +2299,7 @@ mod tests {
                 callbacks: 2,
                 tokens: 1,
                 handovers: 1,
+                pointer_enters: 1,
             },
         }
     }
@@ -2276,7 +2316,8 @@ mod tests {
                  fractional=1 viewport=1",
                 "probe window 638x692 normal=560x720 maximized=false tiled=true chrome=server",
                 "probe scale factor=1.5 buffer_scale=1 buffer=957x1038",
-                "probe counts configures=2 frames=3 callbacks=2 tokens=1 handovers=1",
+                "probe counts configures=2 frames=3 callbacks=2 tokens=1 handovers=1 \
+                 pointer_enters=1",
             ],
         );
     }
