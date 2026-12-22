@@ -101,6 +101,11 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
+      # The cache does not keep a std built from source, and without it every
+      # GTK crate is compiled again. The native job still builds std.
+      - name: Use the prebuilt standard library
+        run: rm .cargo/config.toml
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -121,7 +126,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions@sha256:1fb2df10a57276f90806e1f35454048e30bf1855b7b4ff4808c9ee55887bd852 # gnome-50
+      image: ghcr.io/flathub-infra/flatpak-github-actions@sha256:bdafe63f9ef39536acbf997f5d409fd17bb55805c9b4af2730ae85cdfe24d6f0 # gnome-50
       options: --privileged
     steps:
       - name: Checkout
@@ -131,14 +136,14 @@ jobs:
         uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
         with:
           manifest-path: io.github.borgenk.BnkSound.yml
+          # Uploaded as bnksound-x86_64.flatpak. The release workflow publishes
+          # it.
           bundle: bnksound.flatpak
           # The manifest skips both names, so the build never copies its own
           # output back in.
           build-dir: build-dir
           repo-dir: flatpak-repo
-          # The action restores only keys starting with flatpak-builder-, so any
-          # other prefix downloads every crate again on each build.
-          cache-key: flatpak-builder-${{ github.sha }}
+          cache: false
 
       - name: Verify the app holds the GTK build
         run: |
