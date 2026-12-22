@@ -50,10 +50,11 @@ pub struct Profile {
 impl Profile {
     /// Snapshot the user-visible state into a fresh profile. Streams
     /// without a stable key (no `node.name` / no `app_identity()`) are
-    /// skipped, since they can't be re-matched on apply.
-    pub fn snapshot(
+    /// skipped, since they can't be re-matched on apply. Of several with the
+    /// same key, the last one counts.
+    pub fn snapshot<'a>(
         name: String,
-        streams: &BTreeMap<u32, Stream>,
+        streams: impl IntoIterator<Item = &'a Stream>,
         default_sink: Option<&str>,
         default_source: Option<&str>,
         section_filter: SectionFilter,
@@ -61,7 +62,7 @@ impl Profile {
         let mut sinks = BTreeMap::new();
         let mut sources = BTreeMap::new();
         let mut apps = BTreeMap::new();
-        for stream in streams.values() {
+        for stream in streams {
             match stream.kind {
                 StreamKind::Sink => {
                     if let Some(node_name) = stream.node_name.as_deref() {
@@ -277,7 +278,7 @@ mod tests {
 
         let profile = Profile::snapshot(
             "Work".into(),
-            &streams,
+            streams.values(),
             Some("alsa_output.usb"),
             None,
             SectionFilter::default(),
@@ -313,7 +314,13 @@ mod tests {
         bare_app.binary = None;
         streams.insert(bare_app.id, bare_app);
 
-        let profile = Profile::snapshot("p".into(), &streams, None, None, SectionFilter::default());
+        let profile = Profile::snapshot(
+            "p".into(),
+            streams.values(),
+            None,
+            None,
+            SectionFilter::default(),
+        );
         assert!(profile.sinks.is_empty());
         assert!(profile.apps.is_empty());
     }
@@ -480,7 +487,7 @@ mod tests {
 
         let profile = Profile::snapshot(
             "Call".into(),
-            &streams,
+            streams.values(),
             None,
             Some("alsa_input.usb"),
             SectionFilter::default(),

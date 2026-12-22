@@ -785,7 +785,7 @@ fn confirm_modal(state: &mut App) {
             }
             let profile = Profile::snapshot(
                 trimmed.to_string(),
-                &state.streams,
+                streams_to_save(state),
                 current_default(state, StreamKind::Sink),
                 current_default(state, StreamKind::Source),
                 state.section_filter,
@@ -869,7 +869,7 @@ fn snapshot_active_profile(state: &mut App) {
     };
     let live = Profile::snapshot(
         active_name,
-        &state.streams,
+        streams_to_save(state),
         current_default(state, StreamKind::Sink),
         current_default(state, StreamKind::Source),
         state.section_filter,
@@ -877,6 +877,21 @@ fn snapshot_active_profile(state: &mut App) {
     if let Some(saved) = state.profiles.active_mut() {
         saved.merge_live(live);
     }
+}
+
+/// The streams a profile is made from, the one to go by last: several can
+/// belong to one app, and an idle row says less about it than what it is
+/// playing. A notification sound says nothing about its app.
+fn streams_to_save(state: &App) -> impl Iterator<Item = &AudioStream> {
+    let of = |idle: bool| {
+        state
+            .streams
+            .iter()
+            .filter(move |(id, _)| state.tombstoned.contains(id) == idle)
+            .map(|(_, s)| s)
+            .filter(|s| !is_ephemeral(s))
+    };
+    of(true).chain(of(false))
 }
 
 /// Write window + profiles to disk, surfacing IO errors in the status bar.
@@ -2391,6 +2406,47 @@ mod tests {
                 .any(|c| matches!(c, Command::SetDefaultSink { .. })),
             "{commands:?}"
         );
+    }
+
+    /// An app is saved by what it is playing. A row waiting for it to come back
+    /// and a notification sound say nothing about it.
+    #[test]
+    fn autosave_takes_an_apps_settings_from_what_it_is_playing() {
+        let firefox = |id, volume| {
+            let mut s = app_stream(id);
+            s.binary = Some("firefox".into());
+            s.set_uniform_volume(volume);
+            s
+        };
+        let mut ping = firefox(12, 1.0);
+        ping.media_role = Some("Notification".into());
+
+        let mut state = boot_state();
+        state.streams.insert(10, firefox(10, 0.8));
+        state.streams.insert(11, firefox(11, 0.1));
+        state.tombstoned.insert(11);
+        state.streams.insert(12, ping.clone());
+        state
+            .profiles
+            .insert_or_replace(profile_with("Work", &[], &[], None));
+        state.profiles.active = Some("Work".into());
+        state.dirty = true;
+        update(&mut state, Message::AutoSaveTick);
+        let saved = |state: &App| state.profiles.find("Work").unwrap().apps["bin:firefox"].clone();
+        assert!((saved(&state).volume - 0.8).abs() < 1e-6, "the live one");
+
+        // With nothing playing, the idle row is where the user's edits are.
+        state.streams.remove(&10);
+        state.dirty = true;
+        update(&mut state, Message::AutoSaveTick);
+        assert!((saved(&state).volume - 0.1).abs() < 1e-6, "the idle row");
+
+        // With only the sound left, what is saved stands.
+        state.streams.remove(&11);
+        state.tombstoned.clear();
+        state.dirty = true;
+        update(&mut state, Message::AutoSaveTick);
+        assert!((saved(&state).volume - 0.1).abs() < 1e-6, "still that");
     }
 
     #[test]
