@@ -16,8 +16,8 @@ use crate::pipewire_worker::{BoundMap, ClientMap, Event, MAX_BOUND_CLIENTS};
 
 /// Per-client bookkeeping for the enrichment cache.
 pub(crate) struct BoundClient {
-    _proxy: Client,
     _listener: ClientListener,
+    _proxy: Client,
     /// Full prop dict from the latest info event; empty until that arrives.
     pub(crate) props: BTreeMap<String, String>,
 }

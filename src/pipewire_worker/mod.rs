@@ -173,7 +173,14 @@ pub fn init(evt_tx: BusSender<Event>, pool: Arc<PeakPool>) -> Handle {
 // ---------------------------------------------------------------------------
 
 /// Per-node bookkeeping kept alive while the proxy is bound.
+///
+/// The listeners are hooked into the proxy's own memory and unhook themselves
+/// when they drop, so here and in every struct like it they come before the
+/// proxy: fields drop in order.
 pub(crate) struct Bound {
+    // Listeners deregister when dropped, so we hold them.
+    pub(crate) _node_listener: NodeListener,
+    pub(crate) _proxy_listener: ProxyListener,
     pub(crate) proxy: Node,
     pub(crate) stream: Stream,
     /// Client that owns this Node. Some apps (Spotify) leave Node-level
@@ -186,9 +193,6 @@ pub(crate) struct Bound {
     /// Route `device` sub-id (`card.profile.device`). Pairs with
     /// `device_id` to identify the active route (the hardware-mixer path).
     pub(crate) route_device: Cell<Option<i32>>,
-    // Listeners deregister when dropped, so we hold them.
-    pub(crate) _node_listener: NodeListener,
-    pub(crate) _proxy_listener: ProxyListener,
     /// Capture stream for the UI level meter, torn down with `Bound`.
     /// `None` for unmetered nodes or when stream creation failed
     /// (best-effort, a missing meter doesn't fail the bind).

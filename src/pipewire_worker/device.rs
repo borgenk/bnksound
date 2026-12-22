@@ -32,8 +32,8 @@ pub(crate) struct RouteEntry {
 /// `device` sub-id (matches a sink Node's `card.profile.device`); `props`
 /// mirrors the latest Device-info dict.
 pub(crate) struct BoundDevice {
-    pub(crate) proxy: Device,
     _listener: DeviceListener,
+    pub(crate) proxy: Device,
     pub(crate) routes: Rc<RefCell<HashMap<i32, RouteEntry>>>,
     props: Rc<RefCell<BTreeMap<String, String>>>,
 }

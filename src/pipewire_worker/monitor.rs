@@ -22,9 +22,19 @@ use crate::pipewire_worker::Event;
 
 /// Capture stream + listener kept alongside a bound Node so `drop(Bound)`
 /// tears the meter down (returning the `MeterSlot` to the pool).
+///
+/// The teardown has three steps. Disconnecting takes the stream off the
+/// realtime thread, which uses the listener's data. Then the listener unhooks
+/// itself from the stream, and only then is the stream freed.
 pub(crate) struct MonitorState {
-    _stream: StreamRc,
     _listener: StreamListener<MonitorData>,
+    stream: StreamRc,
+}
+
+impl Drop for MonitorState {
+    fn drop(&mut self) {
+        let _ = self.stream.disconnect();
+    }
 }
 
 /// User-data for the stream callbacks: `param_changed` fills `n_channels`
@@ -204,7 +214,7 @@ pub(crate) fn start_monitor_stream(
     }
 
     Some(MonitorState {
-        _stream: stream,
         _listener: listener,
+        stream,
     })
 }

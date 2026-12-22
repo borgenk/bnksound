@@ -18,8 +18,8 @@ use crate::pipewire_worker::{BoundMap, DefaultMetaSlot, DefaultNodeName, Error, 
 /// `proxy` is reused for writes; the listener gives the readback.
 pub(crate) struct DefaultMeta {
     pub(crate) id: u32,
-    proxy: Metadata,
     _listener: MetadataListener,
+    proxy: Metadata,
 }
 
 /// Bind the `default` Metadata global, tracking `default.audio.sink` /
