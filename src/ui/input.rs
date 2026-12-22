@@ -18,17 +18,31 @@ pub struct Modifiers {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    /// The Super key, named after what is printed on it.
+    pub logo: bool,
 }
 
 impl Modifiers {
     /// No modifier held (a bare key press).
     pub fn is_none(self) -> bool {
-        !self.ctrl && !self.shift && !self.alt
+        self == Modifiers::default()
     }
 
-    /// Exactly Ctrl (no Shift or Alt), the common shortcut form.
+    /// Exactly Ctrl, the common shortcut form.
     pub fn is_ctrl(self) -> bool {
-        self.ctrl && !self.shift && !self.alt
+        self == Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }
+    }
+
+    /// Exactly Ctrl and Shift.
+    pub fn is_ctrl_shift(self) -> bool {
+        self == Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        }
     }
 }
 
@@ -185,10 +199,7 @@ pub fn window_action(target: &HitTarget) -> Option<WindowAction> {
 
 /// Whether a key press asks for a screenshot (Ctrl+Shift+S).
 pub fn is_screenshot_key(event: KeyEvent) -> bool {
-    event.mods.ctrl
-        && event.mods.shift
-        && !event.mods.alt
-        && matches!(event.key, Key::Char('s') | Key::Char('S'))
+    event.mods.is_ctrl_shift() && matches!(event.key, Key::Char('s') | Key::Char('S'))
 }
 
 /// Whether a key press asks the window to fit its columns (Ctrl+Shift+F).
@@ -198,9 +209,7 @@ pub fn is_screenshot_key(event: KeyEvent) -> bool {
 /// action in the other two.
 pub fn is_fit_key(ui: &UiState, event: KeyEvent) -> bool {
     !ui.overlay_focused()
-        && event.mods.ctrl
-        && event.mods.shift
-        && !event.mods.alt
+        && event.mods.is_ctrl_shift()
         && matches!(event.key, Key::Char('f') | Key::Char('F'))
 }
 
@@ -547,6 +556,11 @@ fn hovered_row(ui: &UiState) -> Option<&RowId> {
 /// shortcuts, and emit any messages.
 pub fn on_key(ui: &mut UiState, snapshot: &ViewSnapshot, event: KeyEvent) -> Vec<Message> {
     let mut msgs = Vec::new();
+    // Super chords are the desktop's, so one that gets here was not meant for
+    // the window.
+    if event.mods.logo {
+        return msgs;
+    }
     match ui.focus {
         Focus::Palette => palette_key(ui, snapshot, event, &mut msgs),
         Focus::Modal => modal_key(ui, event, &mut msgs),
@@ -759,7 +773,7 @@ mod tests {
         let ctrl_shift = Modifiers {
             ctrl: true,
             shift: true,
-            alt: false,
+            ..Default::default()
         };
         assert!(!ctrl_shift.is_ctrl(), "ctrl+shift is not bare ctrl");
     }
@@ -1252,6 +1266,41 @@ mod tests {
         assert!(matches!(msgs.as_slice(), [Message::TogglePalette]));
     }
 
+    /// Super chords are the desktop's. One it has no binding for still reaches
+    /// the window, and is not the bare key.
+    #[test]
+    fn a_key_held_with_super_does_nothing_here() {
+        let held = |ctrl, shift| Modifiers {
+            ctrl,
+            shift,
+            logo: true,
+            ..Default::default()
+        };
+        let press = |c, mods| KeyEvent {
+            key: Key::Char(c),
+            mods,
+        };
+
+        let (mut ui, _layout, snap) = scene();
+        ui.hover = Some(HitTarget::RowMute(RowId::Sink(1)));
+        assert!(on_key(&mut ui, &snap, press('m', held(false, false))).is_empty());
+        assert!(on_key(&mut ui, &snap, press('k', held(true, false))).is_empty());
+        assert_eq!(ui.focus, Focus::Body);
+        assert!(!is_fit_key(&ui, press('f', held(true, true))));
+        assert!(!is_screenshot_key(press('s', held(true, true))));
+
+        let (mut ui, _layout, snap) = palette_scene("hello");
+        assert!(on_key(&mut ui, &snap, press('m', held(false, false))).is_empty());
+        assert_eq!(ui.editor.text(), "hello");
+        assert_eq!(clipboard_action(&ui, press('v', held(true, false))), None);
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: held(false, false),
+        };
+        assert!(on_key(&mut ui, &snap, escape).is_empty());
+        assert_eq!(ui.focus, Focus::Palette);
+    }
+
     /// A key typed into a field whose caret has rested starts a fresh blink
     /// run, so the caret blinks again once the user is back.
     #[test]
@@ -1413,7 +1462,7 @@ mod tests {
         let ctrl_shift = Modifiers {
             ctrl: true,
             shift: true,
-            alt: false,
+            ..Default::default()
         };
         let fit = KeyEvent {
             key: Key::Char('f'),
@@ -1437,17 +1486,18 @@ mod tests {
             Modifiers {
                 ctrl: true,
                 shift: false,
-                alt: false,
+                ..Default::default()
             },
             Modifiers {
                 ctrl: false,
                 shift: true,
-                alt: false,
+                ..Default::default()
             },
             Modifiers {
                 ctrl: true,
                 shift: true,
                 alt: true,
+                ..Default::default()
             },
         ] {
             assert!(!is_fit_key(&ui, KeyEvent { mods, ..fit }), "{mods:?}");
@@ -1581,7 +1631,7 @@ mod tests {
             mods: Modifiers {
                 ctrl,
                 shift,
-                alt: false,
+                ..Default::default()
             },
         };
         assert!(is_screenshot_key(key(Key::Char('s'), true, true)));

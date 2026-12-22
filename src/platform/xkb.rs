@@ -200,6 +200,11 @@ impl Keyboard {
         self.mod_active("Mod1")
     }
 
+    /// Whether Super is in effect.
+    pub fn logo_active(&self) -> bool {
+        self.mod_active("Mod4")
+    }
+
     fn mod_active(&self, name: &str) -> bool {
         let Ok(c) = CString::new(name) else {
             return false;
@@ -284,6 +289,8 @@ xkb_keymap {
 
     /// Real-modifier bit for Control, as xkb orders them.
     const CONTROL_MASK: u32 = 1 << 2;
+    /// And for Mod4, which layouts give to Super.
+    const MOD4_MASK: u32 = 1 << 6;
     /// evdev codes, which `key` offsets by 8 itself.
     const EVDEV_LEFTCTRL: u32 = 29;
     const EVDEV_K: u32 = 37;
@@ -305,6 +312,9 @@ xkb_keymap {
         assert!(kb.ctrl_active(), "Control should read as held");
         kb.update_mask(0, 0, 0, 0);
         assert!(!kb.ctrl_active(), "and as released again");
+        kb.update_mask(MOD4_MASK, 0, 0, 0);
+        assert!(kb.logo_active(), "Super should read as held");
+        assert!(!kb.ctrl_active());
     }
 
     #[test]

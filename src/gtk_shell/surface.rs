@@ -285,6 +285,7 @@ fn modifiers(state: gdk::ModifierType) -> Modifiers {
         ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
         shift: state.contains(gdk::ModifierType::SHIFT_MASK),
         alt: state.contains(gdk::ModifierType::ALT_MASK),
+        logo: state.contains(gdk::ModifierType::SUPER_MASK),
     }
 }
 

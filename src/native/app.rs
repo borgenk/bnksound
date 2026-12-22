@@ -1364,6 +1364,7 @@ impl App {
             ctrl: kb.ctrl_active(),
             shift: kb.shift_active(),
             alt: kb.alt_active(),
+            logo: kb.logo_active(),
         };
         let event = KeyEvent { key, mods };
         if input::is_screenshot_key(event) {
