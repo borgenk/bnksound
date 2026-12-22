@@ -34,7 +34,7 @@ pub(crate) fn bind_client(
     let client: Client = match registry.bind(obj) {
         Ok(c) => c,
         Err(e) => {
-            let _ = evt_tx.send(Event::Error(format!("bind client {}: {e}", obj.id)));
+            eprintln!("pipewire: bind client {}: {e}", obj.id);
             return;
         }
     };

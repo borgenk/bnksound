@@ -52,7 +52,7 @@ pub(crate) fn bind_device(
     let device: Device = match registry.bind(obj) {
         Ok(d) => d,
         Err(e) => {
-            let _ = evt_tx.send(Event::Error(format!("bind device {}: {e}", obj.id)));
+            eprintln!("pipewire: bind device {}: {e}", obj.id);
             return;
         }
     };
@@ -118,7 +118,7 @@ pub(crate) fn bind_device(
     device.enum_params(1, Some(ParamType::EnumRoute), 0, u32::MAX);
     device.enum_params(2, Some(ParamType::Route), 0, u32::MAX);
     if let Err(e) = core.sync(0) {
-        let _ = evt_tx.send(Event::Error(format!("device {device_id} core.sync: {e}")));
+        eprintln!("pipewire: device {device_id} core.sync: {e}");
     }
 
     devices.borrow_mut().insert(

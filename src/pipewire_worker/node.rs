@@ -123,7 +123,7 @@ pub(crate) fn bind_node(
     let node: Node = match registry.bind(obj) {
         Ok(n) => n,
         Err(e) => {
-            let _ = evt_tx.send(Event::Error(format!("bind node {}: {e}", obj.id)));
+            eprintln!("pipewire: bind node {}: {e}", obj.id);
             return;
         }
     };
@@ -316,7 +316,6 @@ pub(crate) fn bind_node(
         kind,
         object_serial.as_deref(),
         stream_for_insert.node_name.as_deref(),
-        evt_tx.clone(),
         pool,
     );
 

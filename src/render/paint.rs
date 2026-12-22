@@ -17,7 +17,7 @@ use crate::ui::layout::{ColumnGeom, HitTarget, Layout, RowId, SliderGeom, pin_pr
 use crate::ui::meter::{self, Tier};
 use crate::ui::theme::Palette;
 use crate::ui::{Focus, UiState};
-use crate::view::snapshot::{SinkOption, ViewSnapshot};
+use crate::view::snapshot::{NoticeView, SinkOption, ViewSnapshot};
 
 const NAME_SIZE: f32 = 13.0;
 /// All-caps device form heading, spread apart as in the reference.
@@ -44,6 +44,11 @@ const LAMP_INSET: i32 = 3;
 const PROFILE_SIZE: f32 = 13.0;
 /// Inset from the chip's edge to its label.
 const PROFILE_PAD_X: i32 = 12;
+/// The notice's text, its inset from both ends of the line, and the side of
+/// the cross that dismisses it.
+const NOTICE_SIZE: f32 = 12.0;
+const NOTICE_PAD_X: i32 = 12;
+const NOTICE_CROSS: i32 = 8;
 /// A profile dropdown row: its label size, inset, and corner.
 const MENU_SIZE: f32 = 12.0;
 const MENU_PAD_X: i32 = 10;
@@ -105,6 +110,9 @@ pub fn paint_frame(
         paint_titlebar(p, bar, ui, palette);
     }
     paint_chrome(p, snapshot, layout, ui, font, palette);
+    if let (Some(notice), Some(rect)) = (&snapshot.notice, layout.notice) {
+        paint_notice(p, rect, notice, ui, font, palette);
+    }
     // After the chrome, since the strip it sits in is filled there.
     if let Some(rect) = layout.fit {
         paint_fit_button(p, rect, layout, ui, palette);
@@ -459,6 +467,51 @@ fn paint_chrome(
             _ => continue,
         }
     }
+}
+
+/// Draw the line that says what is wrong, with a cross at the end of one the
+/// user can dismiss.
+fn paint_notice(
+    p: &mut Painter,
+    rect: Rect,
+    notice: &NoticeView,
+    ui: &UiState,
+    font: &Font,
+    palette: &Palette,
+) {
+    if !p.intersects(rect) {
+        return;
+    }
+    p.fill(rect, palette.surface);
+    let mut text = Rect::new(
+        rect.x + NOTICE_PAD_X,
+        rect.y,
+        rect.w - 2 * NOTICE_PAD_X,
+        rect.h,
+    );
+    if notice.dismissible {
+        let cross = Rect::new(
+            rect.right() - NOTICE_PAD_X - NOTICE_CROSS,
+            rect.y + (rect.h - NOTICE_CROSS) / 2,
+            NOTICE_CROSS,
+            NOTICE_CROSS,
+        );
+        let ink = if ui.hover.as_ref() == Some(&HitTarget::Notice) {
+            palette.text
+        } else {
+            palette.text_subtle
+        };
+        p.line(cross.x, cross.y, cross.right(), cross.bottom(), 1.5, ink);
+        p.line(cross.right(), cross.y, cross.x, cross.bottom(), 1.5, ink);
+        text.w = cross.x - NOTICE_PAD_X - text.x;
+    }
+    left_text(
+        p,
+        text,
+        &notice.text,
+        font,
+        TextStyle::new(NOTICE_SIZE, palette.warning),
+    );
 }
 
 /// How a pick button reads: filled when it is on, outlined in the accent when
@@ -1508,6 +1561,30 @@ mod tests {
             non_bg > 1000,
             "expected a drawn frame, {non_bg} non-bg pixels"
         );
+    }
+
+    /// The text of a notice shows up in its line, and nothing of it outside.
+    #[test]
+    fn a_notice_is_written_above_the_mixer() {
+        let mut app = scene();
+        let ink = Palette::dark().warning.to_opaque_u32();
+        let rows_with_ink = |app: &state::App| {
+            let buf = render(app, 560, 720);
+            let rows = buf.pixels().chunks(560).enumerate();
+            rows.filter(|(_, row)| row.contains(&ink))
+                .map(|(y, _)| y as i32)
+                .collect::<Vec<_>>()
+        };
+        let before = rows_with_ink(&app);
+
+        app.offline = true;
+        let snap = build_snapshot(&app, |_| None);
+        let layout = crate::ui::layout::project(&snap, &UiState::new(), Rect::new(0, 0, 560, 720));
+        let line = layout.notice.expect("a line for the notice");
+        let written = rows_with_ink(&app);
+        assert!(before.is_empty(), "the scene has the ink already");
+        assert!(!written.is_empty(), "nothing was written");
+        assert!(written.iter().all(|y| (line.y..line.bottom()).contains(y)));
     }
 
     /// Render with the hover ring at a given strength on the first column.

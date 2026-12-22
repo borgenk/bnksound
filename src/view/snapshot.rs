@@ -97,6 +97,14 @@ pub struct ModalView {
     pub destructive: bool,
 }
 
+/// The line above the mixer, there while something is wrong.
+pub struct NoticeView {
+    pub text: String,
+    /// Whether it waits for the user to have read it. The others are gone as
+    /// soon as what they report is.
+    pub dismissible: bool,
+}
+
 /// The whole render-ready projection.
 pub struct ViewSnapshot {
     pub sinks: Vec<DeviceRowView>,
@@ -110,7 +118,7 @@ pub struct ViewSnapshot {
     pub profile: ProfileMenuView,
     pub palette: PaletteView,
     pub modal: Option<ModalView>,
-    pub status: Option<String>,
+    pub notice: Option<NoticeView>,
     /// PipeWire node id to the rows its peak feeds (a device row, or an app
     /// group row plus its member sub-row when expanded).
     pub meter_routes: HashMap<u32, Vec<RowId>>,
@@ -207,9 +215,28 @@ pub fn build_snapshot(
         profile: profile_menu(state),
         palette: palette(state),
         modal: modal(state),
-        status: state.status.clone(),
+        notice: notice(state),
         meter_routes,
     }
+}
+
+/// The most pressing of what is wrong. The text leads with what it is about,
+/// since a narrow window cuts it short.
+fn notice(state: &App) -> Option<NoticeView> {
+    let lasting = |text: String| NoticeView {
+        text,
+        dismissible: false,
+    };
+    if state.offline {
+        return Some(lasting("No connection to PipeWire".to_string()));
+    }
+    if let Some(reason) = &state.save_error {
+        return Some(lasting(format!("Changes are not saved: {reason}")));
+    }
+    state.load_error.as_ref().map(|text| NoticeView {
+        text: text.clone(),
+        dismissible: true,
+    })
 }
 
 fn device_row(s: &AudioStream, id: RowId) -> DeviceRowView {
@@ -386,6 +413,7 @@ fn modal(state: &App) -> Option<ModalView> {
 mod tests {
     use super::*;
     use crate::domain::{DeviceForm, MAX_VOLUME, SinkForm, StreamKind};
+    use crate::pipewire_worker::Event as WorkerEvent;
     use crate::state;
 
     fn no_titles(_stream: &AudioStream) -> Option<String> {
@@ -402,6 +430,27 @@ mod tests {
 
     fn app() -> App {
         state::empty()
+    }
+
+    /// There is room for one line. Without PipeWire nothing in the window works,
+    /// so that goes first, and each of the others is back once it has had it.
+    #[test]
+    fn the_most_pressing_problem_is_the_one_shown() {
+        let shown = |state: &App| build_snapshot(state, no_titles).notice.map(|n| n.text);
+        let tell = |state: &mut App, event: WorkerEvent| {
+            state::update(state, Message::Worker(Box::new(event)), &mut Vec::new());
+        };
+        let mut state = app();
+        assert_eq!(shown(&state), None);
+
+        state.load_error = Some("old file kept".into());
+        state.save_error = Some("disk full".into());
+        tell(&mut state, WorkerEvent::Disconnected);
+        assert!(shown(&state).expect("a notice").contains("PipeWire"));
+        tell(&mut state, WorkerEvent::Connected);
+        assert!(shown(&state).expect("a notice").contains("disk full"));
+        state.save_error = None;
+        assert_eq!(shown(&state).as_deref(), Some("old file kept"));
     }
 
     #[test]

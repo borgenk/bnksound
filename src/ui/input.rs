@@ -264,6 +264,7 @@ fn button_message(target: &HitTarget) -> Option<Message> {
     use HitTarget::*;
     Some(match target {
         SectionFilter(sec) => Message::ToggleSection(*sec),
+        Notice => Message::NoticeDismissed,
         MuteAll => Message::MuteAllToggled,
         ResetTargets => Message::ResetAllStreamTargets,
         DeviceDefault(RowId::Sink(id)) => Message::MakeDefault(*id),
@@ -1662,6 +1663,30 @@ mod tests {
         assert!(!is_screenshot_key(key(Key::Char('s'), true, false)));
         assert!(!is_screenshot_key(key(Key::Char('s'), false, true)));
         assert!(!is_screenshot_key(key(Key::Char('k'), true, true)));
+    }
+
+    /// What happened to an old file is over, so it goes when it has been read.
+    /// A problem that is still there does not go away for being pressed.
+    #[test]
+    fn a_press_puts_away_only_a_notice_about_something_past() {
+        let press_notice = |app: &mut state::App| {
+            let mut ui = UiState::new();
+            let snap = build_snapshot(app, |_| None);
+            let layout = crate::ui::layout::project(&snap, &ui, Rect::new(0, 0, 560, 720));
+            let line = layout.notice.expect("a line above the mixer");
+            let (x, y) = (line.x + line.w / 2, line.y + line.h / 2);
+            for message in press_at(&mut ui, &layout, &snap, x, y) {
+                state::update(app, message, &mut Vec::new());
+            }
+            build_snapshot(app, |_| None).notice.is_some()
+        };
+
+        let mut app = state::empty();
+        app.load_error = Some("old file kept".into());
+        assert!(!press_notice(&mut app), "it has been read");
+
+        app.save_error = Some("disk full".into());
+        assert!(press_notice(&mut app), "the disk is still full");
     }
 
     #[test]

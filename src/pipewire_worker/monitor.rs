@@ -15,10 +15,8 @@ use pw::core::CoreRc;
 use pw::properties::properties;
 use pw::stream::{StreamFlags, StreamListener, StreamRc};
 
-use crate::bus::Sender as BusSender;
 use crate::domain::StreamKind;
 use crate::meter::{MeterSlot, PeakPool};
-use crate::pipewire_worker::Event;
 
 /// Capture stream + listener kept alongside a bound Node so `drop(Bound)`
 /// tears the meter down (returning the `MeterSlot` to the pool).
@@ -48,7 +46,7 @@ struct MonitorData {
 }
 
 /// Spawn a capture stream tapping `node_id`'s audio and report its peak
-/// level through `tx`. `None` on any setup failure (the meter is a
+/// level into `pool`. `None` on any setup failure (the meter is a
 /// nicety, not load-bearing).
 ///
 /// Four properties keep this from disturbing the audio graph:
@@ -69,7 +67,6 @@ pub(crate) fn start_monitor_stream(
     kind: StreamKind,
     object_serial: Option<&str>,
     node_name: Option<&str>,
-    tx: BusSender<Event>,
     pool: &Arc<PeakPool>,
 ) -> Option<MonitorState> {
     let mut props = properties! {
@@ -97,7 +94,7 @@ pub(crate) fn start_monitor_stream(
     props.insert("target.object", target);
 
     let report_err = |stage: &str, e: pw::Error| {
-        let _ = tx.send(Event::Error(format!("meter {stage} {node_id}: {e}")));
+        eprintln!("pipewire: meter {stage} {node_id}: {e}");
     };
 
     let stream = match StreamRc::new(core.clone(), "bnksound-meter", props) {

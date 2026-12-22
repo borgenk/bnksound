@@ -142,7 +142,6 @@ pub enum Event {
     /// PipeWire cannot be reached. Every stream it had has been removed, and
     /// the worker keeps trying.
     Disconnected,
-    Error(String),
 }
 
 #[derive(Clone)]
@@ -175,7 +174,8 @@ pub fn init(evt_tx: BusSender<Event>, pool: Arc<PeakPool>) -> Handle {
         .name("pipewire".into())
         .spawn(move || {
             if let Err(e) = run(cmd_rx, evt_tx_for_thread.clone(), pool) {
-                let _ = evt_tx_for_thread.send(Event::Error(format!("pipewire thread: {e:#}")));
+                eprintln!("pipewire: {e:#}");
+                let _ = evt_tx_for_thread.send(Event::Disconnected);
             }
         })
         .expect("spawn pipewire thread");
@@ -372,7 +372,7 @@ impl Graph {
             Command::Shutdown => return,
         };
         if let Err(e) = done {
-            let _ = evt_tx.send(Event::Error(format!("{what}: {e:#}")));
+            eprintln!("pipewire: {what}: {e:#}");
         }
     }
 }

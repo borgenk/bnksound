@@ -45,10 +45,7 @@ pub(crate) fn bind_default_meta(
     let proxy: Metadata = match registry.bind(obj) {
         Ok(m) => m,
         Err(e) => {
-            let _ = evt_tx.send(Event::Error(format!(
-                "bind default metadata {}: {e}",
-                obj.id
-            )));
+            eprintln!("pipewire: bind default metadata {}: {e}", obj.id);
             return;
         }
     };

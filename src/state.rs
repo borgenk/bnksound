@@ -59,7 +59,6 @@ pub struct App {
     /// Monotonic counter for fresh app rows. Bumped only when a new row
     /// doesn't inherit a seq from an evicted tombstone; wrapping is fine.
     pub app_seq: u64,
-    pub status: Option<String>,
     /// PipeWire cannot be reached, so there is nothing to mix until the worker
     /// has it back.
     pub offline: bool,
@@ -84,6 +83,8 @@ pub struct App {
     pub file_stale: bool,
     /// Why the last save failed, until one succeeds.
     pub save_error: Option<String>,
+    /// What became of a state file that would not load, until dismissed.
+    pub load_error: Option<String>,
     /// Where to persist the unified state file. `None` disables on-disk
     /// persistence (tests, or environments missing XDG_CONFIG_HOME and HOME).
     pub store_path: Option<PathBuf>,
@@ -180,6 +181,8 @@ pub enum Modal {
 pub enum Message {
     // Boxed: the Stream payload dwarfs the other variants.
     Worker(Box<WorkerEvent>),
+    /// The user has read the notice above the mixer.
+    NoticeDismissed,
     VolumeChanged(u32, f32),
     MuteToggled(u32),
     /// Collapsed app-row slider drag. Proportional master: rescales every
@@ -312,18 +315,24 @@ pub fn empty() -> App {
 /// restores per-app volumes, and re-asserting them would surprise the user.
 /// Pure view state (the section filter) is restored, no audio side effects.
 fn boot_from(store_path: Option<PathBuf>) -> App {
-    let (loaded, load_err) = match store_path.as_deref() {
+    let (loaded, load_error) = match store_path.as_deref() {
         Some(p) => match store::load_from(p) {
             Ok(s) => (s, None),
             // Booting from defaults means the first save would write over the
             // file that would not load, so it is set aside first.
             Err(e) => {
+                eprintln!("load state: {e:#}");
                 let note = match store::quarantine(p) {
                     Ok(kept) => {
-                        format!("load state: {e:#}; kept the old file at {}", kept.display())
+                        let kept = kept.file_name().unwrap_or(kept.as_os_str());
+                        format!(
+                            "Profiles could not be read. The old file is kept as {}",
+                            kept.display()
+                        )
                     }
-                    Err(set_aside) => {
-                        format!("load state: {e:#}; could not set the old file aside: {set_aside}")
+                    Err(e) => {
+                        eprintln!("load state: {e:#}");
+                        "Profiles could not be read, and saving will replace them".to_string()
                     }
                 };
                 (store::State::default(), Some(note))
@@ -342,7 +351,6 @@ fn boot_from(store_path: Option<PathBuf>) -> App {
         expanded_groups: HashSet::new(),
         app_order: BTreeMap::new(),
         app_seq: 0,
-        status: load_err,
         offline: false,
         profiles,
         pending: Pending::default(),
@@ -351,6 +359,7 @@ fn boot_from(store_path: Option<PathBuf>) -> App {
         geometry,
         file_stale: false,
         save_error: None,
+        load_error,
         store_path,
         palette: None,
         section_filter: SectionFilter::default(),
@@ -508,9 +517,6 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
             }
             WorkerEvent::Connected => state.offline = false,
             WorkerEvent::Disconnected => state.offline = true,
-            WorkerEvent::Error(msg) => {
-                state.status = Some(msg);
-            }
         },
         Message::VolumeChanged(id, slider_cubic) => {
             // Sliders are perceptual (cubic); PipeWire wants linear gain.
@@ -596,6 +602,7 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
             state.section_filter.toggle(section);
             mark_dirty(state);
         }
+        Message::NoticeDismissed => state.load_error = None,
         Message::MuteAllToggled => {
             // If anything is unmuted, mute all outputs; else unmute all.
             let target_mute = !state.all_outputs_muted();
@@ -845,11 +852,9 @@ fn confirm_modal(state: &mut App) {
                 });
                 return;
             }
-            if !state.profiles.rename(&old_name, trimmed.to_string()) {
-                state.status = Some(format!("profile '{old_name}' not found"));
-                return;
+            if state.profiles.rename(&old_name, trimmed.to_string()) {
+                persist_state(state);
             }
-            persist_state(state);
         }
         Modal::DeleteProfile { name } => {
             let was_active = state.profiles.active.as_deref() == Some(name.as_str());
@@ -1037,7 +1042,6 @@ fn apply_profile(state: &mut App, name: &str, out: &mut Vec<Command>) {
     }
 
     let Some(profile) = state.profiles.find(name).cloned() else {
-        state.status = Some(format!("profile '{name}' not found"));
         return;
     };
 
@@ -1463,7 +1467,6 @@ mod tests {
             expanded_groups: HashSet::new(),
             app_order: BTreeMap::new(),
             app_seq: 0,
-            status: None,
             offline: false,
             profiles: ProfileStore::default(),
             pending: Pending::default(),
@@ -1472,6 +1475,7 @@ mod tests {
             geometry: Geometry::default(),
             file_stale: false,
             save_error: None,
+            load_error: None,
             store_path: None,
             palette: None,
             section_filter: SectionFilter::default(),
@@ -3410,9 +3414,12 @@ mod tests {
 
         let mut state = boot_from(Some(path.clone()));
         assert!(
-            state.status.as_deref().is_some_and(|s| s.contains("kept")),
-            "the status says where it went: {:?}",
-            state.status,
+            state
+                .load_error
+                .as_deref()
+                .is_some_and(|s| s.contains("state.bin.bad")),
+            "the user is told where it went: {:?}",
+            state.load_error,
         );
         let kept = dir.join("state.bin.bad");
         assert_eq!(std::fs::read(&kept).expect("kept file"), bytes);

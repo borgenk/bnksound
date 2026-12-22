@@ -43,6 +43,8 @@ pub enum HitTarget {
     SectionFilter(Section),
     MuteAll,
     ResetTargets,
+    /// The line above the mixer, while it is one that can be dismissed.
+    Notice,
     // Profile selector and its menu.
     ProfileSelector,
     ProfileApply(String),
@@ -135,6 +137,8 @@ pub mod metrics {
     pub const COLUMN_BOTTOM: i32 = 12;
     /// Height of the strip carrying the profile selector.
     pub const PROFILE_STRIP_HEIGHT: i32 = 34;
+    /// Height of the line above the mixer that says what is wrong.
+    pub const NOTICE_HEIGHT: i32 = 24;
     /// Width of the profile selector chip.
     pub const PROFILE_CHIP_WIDTH: i32 = 140;
     /// Inset from the strip's left edge to the chip. The chip sits nearer the
@@ -281,6 +285,8 @@ pub struct Layout {
     /// titlebar, or failing that at the right of the profile strip. Absent
     /// under a toolkit header, which is not this code's to add buttons to.
     pub fit: Option<Rect>,
+    /// The line that says what is wrong, across the top of the body.
+    pub notice: Option<Rect>,
     /// The left action bar, absent when the user has hidden it.
     pub sidebar: Option<Rect>,
     /// The scrollable column area.
@@ -596,6 +602,24 @@ pub fn project(snapshot: &ViewSnapshot, ui: &UiState, window: Rect) -> Layout {
         });
     }
 
+    // The columns give up the room, so what they hold stays in reach.
+    let (notice, body) = match &snapshot.notice {
+        Some(notice) => {
+            let line = Rect::new(body.x, body.y, body.w, metrics::NOTICE_HEIGHT);
+            if notice.dismissible {
+                hits.push(Hit {
+                    rect: line,
+                    target: HitTarget::Notice,
+                });
+            }
+            (
+                Some(line),
+                Rect::new(body.x, line.bottom(), body.w, body.h - line.h),
+            )
+        }
+        None => (None, body),
+    };
+
     // The action bar takes a fixed strip down the left; the columns take what
     // is left of the body.
     let cfg = &ui.settings;
@@ -706,6 +730,7 @@ pub fn project(snapshot: &ViewSnapshot, ui: &UiState, window: Rect) -> Layout {
         content,
         profile_strip,
         fit,
+        notice,
         sidebar,
         strip,
         columns,
@@ -2031,6 +2056,36 @@ mod tests {
             col.mute.bottom() <= col.rect.bottom(),
             "the mute button hangs out of its column"
         );
+    }
+
+    /// The notice takes its line out of the fader, never out of what a column
+    /// has to be pressed on.
+    #[test]
+    fn a_notice_leaves_the_smallest_window_usable() {
+        let ui = UiState::new();
+        let (w, h) = minimum_size(ui.settings.show_sidebar);
+        let mut snap = columns_snapshot(1);
+        let buttons = |layout: &Layout| layout.hits.iter().map(|h| h.rect.h).collect::<Vec<_>>();
+        let slider = |layout: &Layout| {
+            layout
+                .hits
+                .iter()
+                .position(|h| matches!(h.target, HitTarget::RowSlider(_)))
+                .expect("a slider")
+        };
+        let without = project(&snap, &ui, Rect::new(0, 0, w, h));
+        snap.notice = Some(crate::view::snapshot::NoticeView {
+            text: "something is wrong".into(),
+            dismissible: false,
+        });
+        let with = project(&snap, &ui, Rect::new(0, 0, w, h));
+
+        let line = with.notice.expect("a line for the notice");
+        assert_eq!(line.bottom(), with.strip.y, "the columns start under it");
+        let mut expected = buttons(&without);
+        expected[slider(&without)] -= line.h;
+        assert_eq!(buttons(&with), expected, "only the fader got shorter");
+        assert_eq!(with.columns[0].mute, without.columns[0].mute);
     }
 
     /// The declared minimum is a hint, so a compositor can hand over anything.
