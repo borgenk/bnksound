@@ -139,8 +139,8 @@ pub enum Event {
     StreamRemoved(u32),
     /// PipeWire answered, and its streams follow.
     Connected,
-    /// PipeWire cannot be reached. Every stream it had has been removed, and
-    /// the worker keeps trying.
+    /// PipeWire cannot be reached, and none of its streams can. The worker
+    /// keeps trying.
     Disconnected,
 }
 
@@ -235,16 +235,12 @@ struct Graph {
 }
 
 impl Graph {
-    /// Let go of everything a connection had bound, and say which streams went
-    /// with it. The proxies have to be gone before their core is.
-    fn clear(&self, evt_tx: &BusSender<Event>) {
+    /// Let go of everything a connection had bound. The proxies have to be gone
+    /// before their core is.
+    fn clear(&self) {
         // Each map is emptied before what was in it drops, since a listener
         // that runs during the teardown may look at them.
-        let bound = self.bound.take();
-        for id in bound.keys() {
-            let _ = evt_tx.send(Event::StreamRemoved(*id));
-        }
-        drop(bound);
+        drop(self.bound.take());
         drop(self.clients.take());
         drop(self.devices.take());
         drop(self.default_meta.take());
@@ -530,7 +526,7 @@ fn run(
             let _ = evt_tx.send(Event::Connected);
             told = false;
             main_loop.run();
-            graph.clear(&evt_tx);
+            graph.clear();
             drop(connection);
         }
         if shutdown.get() {

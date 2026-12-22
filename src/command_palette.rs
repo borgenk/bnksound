@@ -228,6 +228,7 @@ mod tests {
         App {
             streams: BTreeMap::new(),
             tombstoned: HashSet::new(),
+            lost: BTreeMap::new(),
             expanded_groups: HashSet::new(),
             app_order: BTreeMap::new(),
             app_seq: 0,

@@ -47,6 +47,9 @@ pub struct App {
     // Node ids whose backing Node is gone but whose row is still shown.
     // Cleared when a fresh stream from the same app reclaims the slot.
     pub tombstoned: HashSet<u32>,
+    /// The idle rows whose stream did not close but went out of sight with the
+    /// connection, each with what was last seen of that stream.
+    pub lost: BTreeMap<u32, AudioStream>,
     /// App-group row keys the user has expanded into per-member sub-rows.
     /// Empty by default. Stale entries are harmless: the UI only consults
     /// them for groups that still exist.
@@ -348,6 +351,7 @@ fn boot_from(store_path: Option<PathBuf>) -> App {
     let mut app = App {
         streams: BTreeMap::new(),
         tombstoned: HashSet::new(),
+        lost: BTreeMap::new(),
         expanded_groups: HashSet::new(),
         app_order: BTreeMap::new(),
         app_seq: 0,
@@ -401,69 +405,22 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
     match message {
         Message::Worker(evt) => match *evt {
             WorkerEvent::StreamAdded(s) | WorkerEvent::StreamUpdated(s) => {
+                // An update can be the first to name the app, so it counts as
+                // the stream coming back until it has.
+                let handover = take_over_idle_row(state, &s);
                 make_room_for(state, s.id);
-                // A fresh app stream matching a tombstoned row evicts the
-                // ghost (one row, not two) and inherits its slider/route
-                // state so in-session edits beat PipeWire's restore. An
-                // update can be the first to name the app, so it counts as
-                // fresh until it has.
-                // Ephemeral streams (libcanberra pings) MUST NOT evict:
-                // they share app_identity with the parent app, so a
-                // notification fired while a tab is tombstoned would wipe
-                // the idle row, then die via !should_tombstone, leaving
-                // the user with no row.
-                let mut inherit: Option<(Option<f32>, Option<bool>, Option<String>)> = None;
-                let mut inherit_seq: Option<u64> = None;
-                if matches!(s.kind, StreamKind::Application)
-                    && !is_ephemeral(&s)
-                    && let Some(new_key) = s.app_identity()
-                    && !is_playing(state, s.id, &new_key)
-                {
-                    let stale: Vec<u32> = state
-                        .tombstoned
-                        .iter()
-                        .copied()
-                        .filter(|tid| {
-                            state
-                                .streams
-                                .get(tid)
-                                .and_then(AudioStream::app_identity)
-                                .is_some_and(|k| k == new_key)
-                        })
-                        .collect();
-                    for tid in stale {
-                        if inherit.is_none()
-                            && let Some(ghost) = state.streams.get(&tid)
-                        {
-                            // Its stream may have closed before it had a
-                            // volume or a mute to pass on.
-                            let known = !ghost.channel_volumes.is_empty();
-                            inherit = Some((
-                                known.then(|| ghost.average_volume()),
-                                (known || ghost.muted).then_some(ghost.muted),
-                                ghost.target_sink_name.clone(),
-                            ));
-                        }
-                        if inherit_seq.is_none() {
-                            inherit_seq = state.app_order.get(&tid).copied();
-                        }
-                        state.tombstoned.remove(&tid);
-                        state.streams.remove(&tid);
-                        state.app_order.remove(&tid);
-                    }
-                }
                 let new_id = s.id;
                 let kind = s.kind;
                 state.streams.insert(new_id, s);
 
                 // First-seen seq so the strip orders by arrival, not node
-                // id. Inherit from an evicted tombstone, else mint fresh on
-                // first sight, else leave an existing seq alone.
+                // id. Inherit from the idle row, else mint fresh on first
+                // sight, else leave an existing seq alone.
                 if matches!(kind, StreamKind::Application)
                     && let std::collections::btree_map::Entry::Vacant(slot) =
                         state.app_order.entry(new_id)
                 {
-                    let seq = inherit_seq.unwrap_or_else(|| {
+                    let seq = handover.seq.unwrap_or_else(|| {
                         let next = state.app_seq;
                         state.app_seq = state.app_seq.wrapping_add(1);
                         next
@@ -472,60 +429,17 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
                 }
 
                 // Pending profile entries fulfill on a matching stream.
-                // The tombstone-inherit branch below overrides this so
-                // in-session edits beat the saved profile.
+                // What the idle row hands over comes after, so in-session
+                // edits beat the saved profile.
                 consume_pending_for_stream(state, new_id, out);
-
-                if let Some((volume, muted, target_sink_name)) = inherit {
-                    // Apply locally first so the UI doesn't wait for the
-                    // Props roundtrip.
-                    if let Some(target) = state.streams.get_mut(&new_id) {
-                        if let Some(volume) = volume {
-                            target.set_uniform_volume(volume);
-                        }
-                        target.muted = muted.unwrap_or(target.muted);
-                        target.target_sink_name = target_sink_name.clone();
-                    }
-                    if let Some(volume) = volume {
-                        out.push(Command::SetVolume {
-                            node_id: new_id,
-                            volume,
-                        });
-                    }
-                    if let Some(mute) = muted {
-                        out.push(Command::SetMute {
-                            node_id: new_id,
-                            mute,
-                        });
-                    }
-                    // Only replay a pin; replaying `None` would clear the
-                    // route the fresh stream came back with.
-                    if target_sink_name.is_some() {
-                        out.push(Command::SetStreamTarget {
-                            node_id: new_id,
-                            sink_node_name: target_sink_name,
-                        });
-                    }
-                }
+                apply_handover(state, new_id, handover, out);
             }
-            WorkerEvent::StreamRemoved(id) => {
-                // Sinks/sources drop immediately on unplug. App streams
-                // tombstone (stay in the list) unless ephemeral event
-                // sounds, which would litter the list with ghosts.
-                let should_tombstone = state
-                    .streams
-                    .get(&id)
-                    .is_some_and(|s| matches!(s.kind, StreamKind::Application) && !is_ephemeral(s));
-                if should_tombstone {
-                    state.tombstoned.insert(id);
-                } else {
-                    state.streams.remove(&id);
-                    state.tombstoned.remove(&id);
-                    state.app_order.remove(&id);
-                }
-            }
+            WorkerEvent::StreamRemoved(id) => close_stream(state, id),
             WorkerEvent::Connected => state.offline = false,
-            WorkerEvent::Disconnected => state.offline = true,
+            WorkerEvent::Disconnected => {
+                state.offline = true;
+                lose_streams(state);
+            }
         },
         Message::VolumeChanged(id, slider_cubic) => {
             // Sliders are perceptual (cubic); PipeWire wants linear gain.
@@ -1335,15 +1249,163 @@ fn consume_pending_for_stream(state: &mut App, stream_id: u32, out: &mut Vec<Com
     }
 }
 
+/// Take the row of a stream that is gone off the strip, or leave it idle.
+/// Sinks and sources drop immediately on unplug. App streams stay unless they
+/// are ephemeral event sounds, which would litter the list with ghosts.
+fn close_stream(state: &mut App, id: u32) {
+    let stays = state
+        .streams
+        .get(&id)
+        .is_some_and(|s| matches!(s.kind, StreamKind::Application) && !is_ephemeral(s));
+    if stays {
+        state.tombstoned.insert(id);
+    } else {
+        remove_row(state, id);
+    }
+}
+
+/// Close every stream, noting how the app streams were when last seen.
+fn lose_streams(state: &mut App) {
+    let live: Vec<u32> = state
+        .streams
+        .keys()
+        .copied()
+        .filter(|id| !state.tombstoned.contains(id))
+        .collect();
+    for id in live {
+        close_stream(state, id);
+        if state.tombstoned.contains(&id)
+            && let Some(row) = state.streams.get(&id)
+        {
+            state.lost.insert(id, row.clone());
+        }
+    }
+}
+
+/// Forget everything about a row, returning what it showed.
+fn remove_row(state: &mut App, id: u32) -> Option<AudioStream> {
+    state.tombstoned.remove(&id);
+    state.lost.remove(&id);
+    state.app_order.remove(&id);
+    state.streams.remove(&id)
+}
+
+/// What an idle row leaves to the stream that takes its place. The stream keeps
+/// what it came with wherever this holds `None`.
+#[derive(Default)]
+struct Handover {
+    volume: Option<f32>,
+    muted: Option<bool>,
+    /// The sink to pin to, the inner `None` being no pin.
+    target: Option<Option<String>>,
+    /// The row's place in the strip.
+    seq: Option<u64>,
+}
+
+/// Remove the idle row that `s` is the return of, so the app has one row and
+/// not two, and say what `s` takes over from it.
+///
+/// A stream that closed is not the one that comes back, so it takes over what
+/// the row shows, and in-session edits beat PipeWire's restore. A stream that
+/// went out of sight with the connection is, and has its settings already. It
+/// takes over only what was changed on the row since.
+///
+/// Ephemeral streams (libcanberra pings) take over nothing: they share
+/// app_identity with the parent app, so a notification fired while a tab is
+/// idle would wipe the idle row, then close and leave the user with no row.
+fn take_over_idle_row(state: &mut App, s: &AudioStream) -> Handover {
+    let Some(key) = s.app_identity() else {
+        return Handover::default();
+    };
+    if is_ephemeral(s) || is_playing(state, s.id, &key) {
+        return Handover::default();
+    }
+    let seq = |state: &App, id: u32| state.app_order.get(&id).copied();
+    let mut rows: Vec<u32> = state
+        .streams
+        .values()
+        .filter(|row| state.tombstoned.contains(&row.id))
+        .filter(|row| row.app_identity().as_ref() == Some(&key))
+        .map(|row| row.id)
+        .collect();
+    rows.sort_by_key(|&id| seq(state, id));
+
+    // Every stream out of sight has a row to come back to. Its id tells which,
+    // unless PipeWire was restarted and handed out new ones.
+    let lost = rows
+        .iter()
+        .filter_map(|&id| Some((id, state.lost.get(&id)?)))
+        .min_by_key(|(_, seen)| seen.id != s.id)
+        .map(|(id, seen)| (id, seen.clone()));
+    if let Some((id, seen)) = lost {
+        let seq = seq(state, id);
+        let Some(row) = remove_row(state, id) else {
+            return Handover::default();
+        };
+        return Handover {
+            volume: (row.channel_volumes != seen.channel_volumes).then(|| row.average_volume()),
+            muted: (row.muted != seen.muted).then_some(row.muted),
+            target: (row.target_sink_name != seen.target_sink_name).then_some(row.target_sink_name),
+            seq,
+        };
+    }
+
+    let seq = rows.iter().find_map(|&id| seq(state, id));
+    let closed: Vec<AudioStream> = rows
+        .into_iter()
+        .filter_map(|id| remove_row(state, id))
+        .collect();
+    let Some(row) = closed.into_iter().next() else {
+        return Handover::default();
+    };
+    // Its stream may have closed before it had a volume or a mute to leave.
+    let known = !row.channel_volumes.is_empty();
+    Handover {
+        volume: known.then(|| row.average_volume()),
+        muted: (known || row.muted).then_some(row.muted),
+        // Only a pin. Leaving the lack of one would clear the route the stream
+        // came back with.
+        target: row.target_sink_name.map(Some),
+        seq,
+    }
+}
+
+/// Give stream `id` what it takes over from its idle row. Applied locally too,
+/// so the window does not wait for the echo.
+fn apply_handover(state: &mut App, id: u32, handover: Handover, out: &mut Vec<Command>) {
+    let Some(s) = state.streams.get_mut(&id) else {
+        return;
+    };
+    if let Some(volume) = handover.volume {
+        s.set_uniform_volume(volume);
+        out.push(Command::SetVolume {
+            node_id: id,
+            volume,
+        });
+    }
+    if let Some(mute) = handover.muted {
+        s.muted = mute;
+        out.push(Command::SetMute { node_id: id, mute });
+    }
+    if let Some(target) = handover.target {
+        s.target_sink_name = target.clone();
+        out.push(Command::SetStreamTarget {
+            node_id: id,
+            sink_node_name: target,
+        });
+    }
+}
+
 /// Clear node id `id`, which a new stream has been given, of an idle row. The
 /// row moves if its app can still come back to it. Ids are handed out from the
 /// bottom, so it goes to the top of the range.
 fn make_room_for(state: &mut App, id: u32) {
-    if !state.tombstoned.remove(&id) {
+    if !state.tombstoned.contains(&id) {
         return;
     }
-    let row = state.streams.remove(&id);
-    let seq = state.app_order.remove(&id);
+    let seq = state.app_order.get(&id).copied();
+    let seen = state.lost.get(&id).cloned();
+    let row = remove_row(state, id);
     let Some(mut row) = row.filter(|row| row.app_identity().is_some()) else {
         return;
     };
@@ -1358,6 +1420,9 @@ fn make_room_for(state: &mut App, id: u32) {
     state.tombstoned.insert(free);
     if let Some(seq) = seq {
         state.app_order.insert(free, seq);
+    }
+    if let Some(seen) = seen {
+        state.lost.insert(free, seen);
     }
 }
 
@@ -1476,6 +1541,7 @@ mod tests {
         App {
             streams: BTreeMap::new(),
             tombstoned: HashSet::new(),
+            lost: BTreeMap::new(),
             expanded_groups: HashSet::new(),
             app_order: BTreeMap::new(),
             app_seq: 0,
@@ -1727,6 +1793,108 @@ mod tests {
         assert!(live.muted);
         assert!((live.average_volume() - 1.0).abs() < 1e-6);
         assert!(state.tombstoned.contains(&10), "the idle row stays");
+    }
+
+    /// Streams of one app, told apart by their channels.
+    fn firefox(id: u32, channels: [f32; 2], muted: bool) -> AudioStream {
+        let mut s = app_stream(id);
+        s.binary = Some("firefox".into());
+        s.channel_volumes = channels.to_vec();
+        s.muted = muted;
+        s
+    }
+
+    /// The streams behind a lost connection played on, or were restored by the
+    /// session manager. Either way they have the settings they should have, and
+    /// the rows are only what was last seen of them.
+    #[test]
+    fn a_lost_connection_changes_nothing_about_the_streams_behind_it() {
+        let loud = firefox(10, [1.0, 0.2], false);
+        let quiet = firefox(11, [0.1, 0.1], true);
+        // The same ids when PipeWire was up all along, others when it was not.
+        for (loud_id, quiet_id) in [(10, 11), (11, 10), (30, 31)] {
+            let mut state = boot_state();
+            for event in [
+                WorkerEvent::StreamAdded(sink_stream(1, "alsa_output.usb")),
+                WorkerEvent::StreamAdded(loud.clone()),
+                WorkerEvent::StreamAdded(quiet.clone()),
+                WorkerEvent::Disconnected,
+            ] {
+                update(&mut state, Message::Worker(Box::new(event)));
+            }
+            assert!(!state.streams.contains_key(&1), "a device goes at once");
+            assert_eq!(state.tombstoned.len(), 2, "the apps wait");
+
+            let mut loud = loud.clone();
+            let mut quiet = quiet.clone();
+            (loud.id, quiet.id) = (loud_id, quiet_id);
+            for event in [
+                WorkerEvent::Connected,
+                WorkerEvent::StreamAdded(loud.clone()),
+                WorkerEvent::StreamAdded(quiet.clone()),
+            ] {
+                let commands = commands_for(&mut state, Message::Worker(Box::new(event)));
+                assert_eq!(commands, [], "back as {loud_id} and {quiet_id}");
+            }
+            assert_eq!(state.streams[&loud_id], loud);
+            assert_eq!(state.streams[&quiet_id], quiet);
+            assert_eq!(state.streams.len(), 2);
+            assert!(state.tombstoned.is_empty());
+        }
+    }
+
+    /// What was changed while there was no connection reaches the stream it was
+    /// changed on, and nothing else does.
+    #[test]
+    fn a_change_made_without_a_connection_is_carried_over_on_its_own() {
+        let mut state = boot_state();
+        let (one, two) = (
+            firefox(10, [1.0, 0.2], false),
+            firefox(11, [0.1, 0.1], false),
+        );
+        for event in [
+            WorkerEvent::StreamAdded(one.clone()),
+            WorkerEvent::StreamAdded(two.clone()),
+            WorkerEvent::Disconnected,
+        ] {
+            update(&mut state, Message::Worker(Box::new(event)));
+        }
+        update(&mut state, Message::MuteToggled(11));
+
+        let mut commands = Vec::new();
+        for stream in [one, two] {
+            commands.extend(commands_for(
+                &mut state,
+                Message::Worker(Box::new(WorkerEvent::StreamAdded(stream))),
+            ));
+        }
+        let mute = Command::SetMute {
+            node_id: 11,
+            mute: true,
+        };
+        assert_eq!(commands, [mute]);
+        assert_eq!(state.streams[&10].channel_volumes, [1.0, 0.2]);
+    }
+
+    /// A tab that was closed before the connection went is still closed after
+    /// it. The one that was playing comes back to its own row.
+    #[test]
+    fn a_closed_stream_stays_closed_across_a_lost_connection() {
+        let mut state = boot_state();
+        let playing = firefox(11, [1.0, 1.0], false);
+        for event in [
+            WorkerEvent::StreamAdded(firefox(10, [0.3, 0.3], true)),
+            WorkerEvent::StreamAdded(playing.clone()),
+            WorkerEvent::StreamRemoved(10),
+            WorkerEvent::Disconnected,
+        ] {
+            update(&mut state, Message::Worker(Box::new(event)));
+        }
+
+        let back = Message::Worker(Box::new(WorkerEvent::StreamAdded(playing.clone())));
+        assert_eq!(commands_for(&mut state, back), []);
+        assert_eq!(state.streams[&11], playing);
+        assert_eq!(state.tombstoned, HashSet::from([10]));
     }
 
     /// What app a stream belongs to can arrive after the stream itself, and

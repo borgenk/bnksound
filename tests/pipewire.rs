@@ -15,9 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bnksound::bus::{self, Receiver};
-use bnksound::domain::Stream;
+use bnksound::domain::{Stream, StreamKind};
 use bnksound::meter::PeakPool;
 use bnksound::pipewire_worker::{self, Command, Event, Handle};
+use bnksound::state::{self, App, Message};
 
 /// How long to wait for something the daemons or the worker have to do.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -207,62 +208,115 @@ fn apps_are_heard_when_the_session_manager_starts_last() {
     );
 }
 
-/// The worker can be up before PipeWire is, and outlives it. After a restart it
-/// has the new daemon's streams, its meters run and its commands arrive.
+/// The worker with the state it feeds, as the window has them.
+struct Mixer {
+    app: App,
+    worker: Handle,
+    events: Receiver<Event>,
+    pool: Arc<PeakPool>,
+    /// What the events led to being sent, in order.
+    commands: Vec<String>,
+}
+
+impl Mixer {
+    fn new() -> Mixer {
+        let (worker, events, pool) = worker();
+        Mixer {
+            app: state::empty(),
+            worker,
+            events,
+            pool,
+            commands: Vec::new(),
+        }
+    }
+
+    /// Something the user does.
+    fn act(&mut self, message: Message) {
+        let mut commands = Vec::new();
+        state::update(&mut self.app, message, &mut commands);
+        for command in commands {
+            self.worker.send(command);
+        }
+    }
+
+    /// Follow the worker until `done`.
+    fn follow(&mut self, what: &str, done: impl Fn(&Mixer) -> bool) {
+        wait_until(what, || {
+            let mut events = Vec::new();
+            self.events.drain(|event| events.push(event));
+            for event in events {
+                let mut commands = Vec::new();
+                let message = Message::Worker(Box::new(event));
+                state::update(&mut self.app, message, &mut commands);
+                for command in commands {
+                    self.commands.push(format!("{command:?}"));
+                    self.worker.send(command);
+                }
+            }
+            done(self)
+        });
+    }
+
+    fn sink(&self) -> Option<&Stream> {
+        self.app
+            .streams
+            .values()
+            .find(|s| s.node_name.as_deref() == Some(SINK))
+    }
+
+    /// The app streams that play, by id.
+    fn playing(&self) -> Vec<&Stream> {
+        self.app
+            .streams
+            .values()
+            .filter(|s| s.kind == StreamKind::Application)
+            .filter(|s| !self.app.tombstoned.contains(&s.id))
+            .collect()
+    }
+
+    fn hears(&self, node_id: u32) -> bool {
+        let mut heard = false;
+        self.pool.drain(|node, _| heard |= node == node_id);
+        heard
+    }
+}
+
+/// The worker can be up before PipeWire is, and outlives it. After a restart
+/// the new daemon's streams are there, the meters run, commands arrive, and
+/// nobody's settings were touched.
 #[test]
 #[ignore = "needs pipewire and wireplumber; run with make test-pipewire"]
 fn the_worker_follows_pipewire_across_a_restart() {
     Session::run("the_worker_follows_pipewire_across_a_restart", |session| {
-        let (worker, events, pool) = worker();
-        wait_for(&events, "word that PipeWire is missing", |event| {
-            matches!(event, Event::Disconnected).then_some(())
-        });
+        let mut mixer = Mixer::new();
+        mixer.follow("word that PipeWire is missing", |m| m.app.offline);
 
-        let mut lost = Vec::new();
         for round in ["first", "second"] {
             let pipewire = session.pipewire();
             // All at once, as the clients of a restarted daemon arrive.
             let manager = Running::start(&mut Process::new("wireplumber"));
             let players = [(); 3].map(|()| session.player());
 
-            let mut live = Vec::new();
-            let sink = wait_for(&events, &format!("{round} sink"), |event| {
-                if let Event::StreamAdded(s) = &event {
-                    live.push(s.id);
-                }
-                sink_added(event)
+            mixer.follow(&format!("{round} set of streams"), |m| {
+                m.sink().is_some_and(|sink| m.hears(sink.id))
+                    && m.playing().len() == 3
+                    && m.playing().iter().all(|s| !s.channel_volumes.is_empty())
             });
-            wait_until(&format!("sound on the {round} sink"), || {
-                let mut heard = false;
-                pool.drain(|node, _| heard |= node == sink.id);
-                heard
-            });
-            worker.send(Command::SetMute {
-                node_id: sink.id,
-                mute: true,
-            });
-            wait_for(&events, &format!("mute of the {round} sink"), |event| {
-                match event {
-                    Event::StreamAdded(s) => live.push(s.id),
-                    Event::StreamUpdated(s) if s.id == sink.id && s.muted => return Some(()),
-                    _ => {}
-                }
-                None
+            assert!(!mixer.app.offline);
+            assert!(mixer.app.tombstoned.is_empty(), "every app is back");
+            assert!(mixer.commands.is_empty(), "sent {:?}", mixer.commands);
+
+            let sink = mixer.sink().unwrap().id;
+            mixer.act(Message::MuteToggled(sink));
+            mixer.follow(&format!("mute of the {round} sink"), |m| {
+                m.sink().is_some_and(|sink| sink.muted)
             });
 
             drop((pipewire, manager, players));
-            wait_for(&events, &format!("end of the {round} daemon"), |event| {
-                match event {
-                    Event::StreamAdded(s) => live.push(s.id),
-                    Event::StreamRemoved(id) => live.retain(|known| *known != id),
-                    Event::Disconnected => return Some(()),
-                    _ => {}
-                }
-                None
-            });
-            lost.push(live);
+            mixer.follow(&format!("end of the {round} daemon"), |m| m.app.offline);
+            assert!(mixer.sink().is_none(), "the sink went with its daemon");
+            assert!(mixer.playing().is_empty(), "so did the apps' streams");
         }
-        assert_eq!(lost, [[0_u32; 0]; 2], "streams that outlived their daemon");
-        worker.send(Command::Shutdown);
+        mixer.worker.send(Command::Shutdown);
     });
 }
