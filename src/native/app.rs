@@ -885,10 +885,8 @@ impl App {
                 let _time = r.u32();
                 let button = r.u32().unwrap_or(0);
                 let state = r.u32().unwrap_or(0);
-                let b = match button {
-                    BTN_RIGHT => MouseButton::Right,
-                    BTN_MIDDLE => MouseButton::Middle,
-                    _ => MouseButton::Left,
+                let Some(b) = mouse_button(button) else {
+                    return Ok(());
                 };
                 let action = if state == BUTTON_PRESSED {
                     PointerAction::Press(b)
@@ -1971,6 +1969,17 @@ impl fmt::Display for Facts {
     }
 }
 
+/// The button a Linux input code names, or None for one the window has no use
+/// for.
+fn mouse_button(code: u32) -> Option<MouseButton> {
+    match code {
+        BTN_LEFT => Some(MouseButton::Left),
+        BTN_RIGHT => Some(MouseButton::Right),
+        BTN_MIDDLE => Some(MouseButton::Middle),
+        _ => None,
+    }
+}
+
 /// What a configure's state array says about the window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct ToplevelStates {
@@ -2176,6 +2185,19 @@ mod tests {
 
         retired.forget(7);
         assert_eq!(retired.receive(7, evt::DATA_SOURCE_SEND), None);
+    }
+
+    /// The buttons past the first three are for programs that go back and
+    /// forward, and a press on one is not a click.
+    #[test]
+    fn only_the_three_plain_buttons_are_clicks() {
+        const BTN_SIDE: u32 = 0x113;
+        const BTN_EXTRA: u32 = 0x114;
+        assert_eq!(mouse_button(BTN_LEFT), Some(MouseButton::Left));
+        assert_eq!(mouse_button(BTN_RIGHT), Some(MouseButton::Right));
+        assert_eq!(mouse_button(BTN_MIDDLE), Some(MouseButton::Middle));
+        assert_eq!(mouse_button(BTN_SIDE), None);
+        assert_eq!(mouse_button(BTN_EXTRA), None);
     }
 
     #[test]

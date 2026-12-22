@@ -172,7 +172,9 @@ pub fn attach_controllers(
     {
         let on_input = Rc::clone(&on_input);
         click.connect_pressed(move |g, _n, x, y| {
-            let button = mouse_button(g.current_button());
+            let Some(button) = mouse_button(g.current_button()) else {
+                return;
+            };
             on_input(Input::Pointer(
                 PointerEvent {
                     x,
@@ -186,7 +188,9 @@ pub fn attach_controllers(
     {
         let on_input = Rc::clone(&on_input);
         click.connect_released(move |g, _n, x, y| {
-            let button = mouse_button(g.current_button());
+            let Some(button) = mouse_button(g.current_button()) else {
+                return;
+            };
             on_input(Input::Pointer(
                 PointerEvent {
                     x,
@@ -272,11 +276,13 @@ fn event_ms(gesture: &gtk::GestureClick) -> u32 {
         .unwrap_or_default()
 }
 
-fn mouse_button(button: u32) -> MouseButton {
+/// The button a GDK number names, or None for one the window has no use for.
+fn mouse_button(button: u32) -> Option<MouseButton> {
     match button {
-        gdk::BUTTON_SECONDARY => MouseButton::Right,
-        gdk::BUTTON_MIDDLE => MouseButton::Middle,
-        _ => MouseButton::Left,
+        gdk::BUTTON_PRIMARY => Some(MouseButton::Left),
+        gdk::BUTTON_SECONDARY => Some(MouseButton::Right),
+        gdk::BUTTON_MIDDLE => Some(MouseButton::Middle),
+        _ => None,
     }
 }
 

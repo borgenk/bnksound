@@ -484,7 +484,7 @@ pub fn on_pointer(
             }
             ui.dirty.mark_full();
         }
-        PointerAction::Release(_) => {
+        PointerAction::Release(MouseButton::Left) => {
             if let Some(Drag::ProfileReorder(name)) = ui.drag.take()
                 && let Some(m) = profile_drop(layout, &name, xi, yi)
             {
@@ -526,7 +526,7 @@ pub fn on_pointer(
                 }
             }
         }
-        PointerAction::Press(_) => {}
+        PointerAction::Press(_) | PointerAction::Release(_) => {}
     }
     msgs
 }
@@ -1205,6 +1205,29 @@ mod tests {
             2,
         );
         assert!(msgs.is_empty(), "coming back moved something: {msgs:?}");
+    }
+
+    /// Only the button that started a drag ends it.
+    #[test]
+    fn another_button_coming_up_leaves_the_drag_alone() {
+        let (mut ui, layout, snap) = scene();
+        let track = layout
+            .columns
+            .iter()
+            .find(|c| c.id == RowId::Sink(1))
+            .expect("sink column")
+            .slider
+            .track;
+        let (x, y) = (track.x + track.w / 2, track.y + track.h / 2);
+        press_at(&mut ui, &layout, &snap, x, y);
+        let release = |ui: &mut UiState, b| {
+            pointer_at(ui, &layout, &snap, PointerAction::Release(b), x, y, 1)
+        };
+
+        release(&mut ui, MouseButton::Right);
+        assert!(matches!(ui.drag, Some(Drag::Slider(RowId::Sink(1)))));
+        release(&mut ui, MouseButton::Left);
+        assert!(ui.drag.is_none());
     }
 
     #[test]
