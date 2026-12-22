@@ -626,9 +626,10 @@ pub fn project(snapshot: &ViewSnapshot, ui: &UiState, window: Rect) -> Layout {
     let scroll_x = ui.scroll_x.clamp(0, scroll_max_x);
     let mut x = strip.x + STRIP_PAD - scroll_x;
     let mut columns = Vec::new();
+    let mut column_hits = Vec::new();
     let mut place = |spec: ColumnSpec, x: &mut i32, columns: &mut Vec<ColumnGeom>| {
         let rect = Rect::new(*x, col_top, metrics::COLUMN_WIDTH, col_h);
-        columns.push(column(spec, rect, &mut hits));
+        columns.push(column(spec, rect, &mut column_hits));
         *x += metrics::COLUMN_WIDTH + COL_GAP;
     };
     let device_spec = |row: &DeviceRowView| ColumnSpec {
@@ -662,6 +663,13 @@ pub fn project(snapshot: &ViewSnapshot, ui: &UiState, window: Rect) -> Layout {
             place(spec, &mut x, &mut columns);
         }
     }
+
+    // Columns are drawn clipped to the strip, and take presses only where they
+    // are drawn.
+    hits.extend(column_hits.into_iter().filter_map(|hit| {
+        let rect = hit.rect.intersect(strip);
+        (!rect.is_empty()).then_some(Hit { rect, ..hit })
+    }));
 
     // The rule belongs between two columns, so the run's right edge does
     // without. It would otherwise fall a pixel outside the width the columns
@@ -1966,6 +1974,28 @@ mod tests {
         let mut ui = UiState::new();
         ui.scroll_x = scroll_x;
         project(&snap, &ui, Rect::new(0, 0, 300, 400))
+    }
+
+    /// A scrolled column is drawn only inside the strip, so that is also the
+    /// only place a press can land on it. What it covers past the edge belongs
+    /// to the action bar there.
+    #[test]
+    fn a_column_scrolled_under_the_action_bar_leaves_it_its_presses() {
+        let still = narrow(8, 0);
+        let bar = still.sidebar.expect("the action bar is shown");
+        let max = still.scroll_max_x;
+        assert!(max > 0, "the run has to overrun the window");
+        let aims: Vec<(i32, i32, Option<HitTarget>)> = (bar.y..bar.bottom())
+            .step_by(3)
+            .flat_map(|y| (bar.x..bar.right()).step_by(3).map(move |x| (x, y)))
+            .map(|(x, y)| (x, y, still.hit(x, y).cloned()))
+            .collect();
+        for scroll in 0..=max {
+            let layout = narrow(8, scroll);
+            for (x, y, target) in &aims {
+                assert_eq!(layout.hit(*x, *y), target.as_ref(), "{x},{y} at {scroll}");
+            }
+        }
     }
 
     /// The minimum is only worth advertising if a column actually fits in it:
