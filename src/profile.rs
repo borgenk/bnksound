@@ -148,15 +148,20 @@ pub struct ProfileStore {
     pub active: Option<String>,
 }
 
-/// Profile entries with no matching live stream at apply time, consumed
-/// as matching streams arrive. Re-populated on each profile apply.
+/// What the active profile and live state still owe each other. Starts over
+/// on each profile apply.
 #[derive(Debug, Clone, Default)]
 pub struct Pending {
+    // Profile entries with no matching live stream at apply time, consumed as
+    // matching streams arrive.
     pub sinks: BTreeMap<String, DeviceSettings>,
     pub apps: BTreeMap<String, AppSettings>,
     pub sources: BTreeMap<String, DeviceSettings>,
     pub default_sink: Option<String>,
     pub default_source: Option<String>,
+    // Defaults picked in the window, which the next save puts in the profile.
+    pub picked_sink: Option<String>,
+    pub picked_source: Option<String>,
 }
 
 impl Pending {
@@ -166,12 +171,18 @@ impl Pending {
             && self.sources.is_empty()
             && self.default_sink.is_none()
             && self.default_source.is_none()
+            && self.picked_sink.is_none()
+            && self.picked_source.is_none()
     }
 }
 
 impl ProfileStore {
     pub fn find(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
+    }
+
+    pub fn active(&self) -> Option<&Profile> {
+        self.find(self.active.as_deref()?)
     }
 
     /// The active profile, for changing it in place.

@@ -874,8 +874,12 @@ fn snapshot_active_profile(state: &mut App) {
         current_default(state, StreamKind::Source),
         state.section_filter,
     );
+    let picked_sink = state.pending.picked_sink.take();
+    let picked_source = state.pending.picked_source.take();
     if let Some(saved) = state.profiles.active_mut() {
         saved.merge_live(live);
+        saved.default_sink = picked_sink.or(saved.default_sink.take());
+        saved.default_source = picked_source.or(saved.default_source.take());
     }
 }
 
@@ -918,33 +922,33 @@ fn current_default(state: &App, kind: StreamKind) -> Option<&str> {
         .and_then(|s| s.node_name.as_deref())
 }
 
-/// Make stream `id` the system default for its direction. No-op if `id`
-/// isn't a non-default device of `kind` or no worker handle exists.
+/// Make device `id` the system default for its direction, and the active
+/// profile's from the next save. No-op on the device that already is both.
 fn make_default(state: &mut App, id: u32, kind: StreamKind, out: &mut Vec<Command>) {
-    let target = state
-        .streams
-        .get(&id)
-        .filter(|s| s.kind == kind && !s.is_default)
-        .and_then(|s| s.node_name.clone());
-    let Some(node_name) = target else {
+    let Some(device) = state.streams.get(&id).filter(|s| s.kind == kind) else {
         return;
     };
-    // The pick settles the saved default too. One that is not connected would
-    // otherwise be kept, and would take over again when it connects.
-    let profile = state.profiles.active_mut();
+    let Some(node_name) = device.node_name.clone() else {
+        return;
+    };
+    // With the saved default away, another device stands in for it. Picking
+    // that one changes nothing now, and everything once the saved one is back.
+    let saved = state.profiles.active().and_then(|p| match kind {
+        StreamKind::Sink => p.default_sink.as_deref(),
+        _ => p.default_source.as_deref(),
+    });
+    if device.is_default && saved.is_none_or(|saved| saved == node_name) {
+        return;
+    }
     match kind {
         StreamKind::Sink => {
             state.pending.default_sink = None;
-            if let Some(profile) = profile {
-                profile.default_sink = Some(node_name.clone());
-            }
+            state.pending.picked_sink = Some(node_name.clone());
             out.push(Command::SetDefaultSink { node_name });
         }
         StreamKind::Source => {
             state.pending.default_source = None;
-            if let Some(profile) = profile {
-                profile.default_source = Some(node_name.clone());
-            }
+            state.pending.picked_source = Some(node_name.clone());
             out.push(Command::SetDefaultSource { node_name });
         }
         StreamKind::Application => return,
@@ -2447,6 +2451,69 @@ mod tests {
         state.dirty = true;
         update(&mut state, Message::AutoSaveTick);
         assert!((saved(&state).volume - 0.1).abs() < 1e-6, "still that");
+    }
+
+    /// With the saved default away, the device standing in for it looks like
+    /// the default already. A click on it still has to count.
+    #[test]
+    fn the_device_standing_in_for_an_absent_default_can_be_picked() {
+        let mut state = boot_state();
+        let mut speakers = sink_stream(100, "alsa_output.usb");
+        speakers.is_default = true;
+        state.streams.insert(100, speakers);
+        state.profiles.insert_or_replace(profile_with(
+            "Work",
+            &[],
+            &[],
+            Some("bluez_output.headset"),
+        ));
+        update(&mut state, Message::ApplyProfile("Work".into()));
+
+        update(&mut state, Message::MakeDefault(100));
+        update(&mut state, Message::AutoSaveTick);
+        assert_eq!(
+            state.profiles.find("Work").unwrap().default_sink.as_deref(),
+            Some("alsa_output.usb")
+        );
+        assert!(state.pending.default_sink.is_none());
+
+        // Once it is the saved one too there is nothing left to do.
+        assert!(commands_for(&mut state, Message::MakeDefault(100)).is_empty());
+        assert!(!state.dirty);
+    }
+
+    /// A pick is the user's until it is saved, so it survives a save that runs
+    /// before the audio server has answered, and applying the profile again
+    /// takes it back.
+    #[test]
+    fn a_default_pick_is_saved_with_the_profile_and_not_before() {
+        let mut state = boot_state();
+        let mut speakers = sink_stream(100, "alsa_output.usb");
+        speakers.is_default = true;
+        state.streams.insert(100, speakers);
+        state
+            .streams
+            .insert(101, sink_stream(101, "alsa_output.hdmi"));
+        state
+            .profiles
+            .insert_or_replace(profile_with("Work", &[], &[], Some("alsa_output.usb")));
+        state.profiles.active = Some("Work".into());
+
+        update(&mut state, Message::MakeDefault(101));
+        let commands = commands_for(&mut state, Message::ApplyProfile("Work".into()));
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, Command::SetDefaultSink { node_name } if node_name == "alsa_output.usb")),
+            "{commands:?}"
+        );
+
+        update(&mut state, Message::MakeDefault(101));
+        update(&mut state, Message::AutoSaveTick);
+        assert_eq!(
+            state.profiles.find("Work").unwrap().default_sink.as_deref(),
+            Some("alsa_output.hdmi")
+        );
     }
 
     #[test]
