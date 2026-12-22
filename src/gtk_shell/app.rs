@@ -25,7 +25,7 @@ use crate::render::screenshot;
 use crate::render::text::Font;
 use crate::runtime::Runtime;
 use crate::settings;
-use crate::shell::{AUTOSAVE_DELAY, Shell};
+use crate::shell::Shell;
 use crate::state::Message;
 use crate::ui::input::{self, ClipboardAction, PointerAction};
 use crate::ui::{CARET_BLINK, Chrome, FitStep};
@@ -397,16 +397,19 @@ impl Timers {
     /// Start whichever timer the latest change gave work to: a save once the
     /// disk is behind, a blink once a field has focus.
     fn arm(self: &Rc<Self>) {
-        let (unsaved, blinking) = {
+        let (save_due_in, blinking) = {
             let shell = self.shell.borrow();
-            (shell.unsaved(), shell.ui.caret_blinking())
+            (shell.save_due_in(), shell.ui.caret_blinking())
         };
-        if unsaved && !self.saving.replace(true) {
+        if let Some(wait) = save_due_in
+            && !self.saving.replace(true)
+        {
             let timers = Rc::clone(self);
-            glib::timeout_add_local_once(AUTOSAVE_DELAY, move || {
+            glib::timeout_add_local_once(wait, move || {
                 timers.saving.set(false);
                 timers.shell.borrow_mut().tick_autosave();
-                // A failed save has something to say on the status line.
+                // A save that failed is due another attempt.
+                timers.arm();
                 timers.frames.request();
             });
         }

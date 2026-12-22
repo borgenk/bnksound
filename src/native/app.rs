@@ -31,7 +31,7 @@ use crate::render::screenshot;
 use crate::render::text::Font;
 use crate::runtime::Runtime;
 use crate::settings::Decorations;
-use crate::shell::{AUTOSAVE_DELAY, Shell};
+use crate::shell::Shell;
 use crate::state::Message as AppMessage;
 use crate::ui::input::{
     self, ClipboardAction, Key, KeyEvent, Modifiers, MouseButton, PointerAction, PointerEvent,
@@ -1816,8 +1816,8 @@ impl App {
         }
 
         // Arm a save on the first edit the disk does not have yet.
-        if self.autosave_due.is_none() && self.shell.unsaved() {
-            self.autosave_due = Some(now + AUTOSAVE_DELAY);
+        if self.autosave_due.is_none() {
+            self.autosave_due = self.shell.save_due_in().map(|wait| now + wait);
         }
 
         // Paced by the frame callback. Changes that land while one is out,

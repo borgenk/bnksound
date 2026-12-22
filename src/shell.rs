@@ -19,10 +19,6 @@ use crate::ui::layout::RowId;
 use crate::ui::meter::PEAK_DECAY_INTERVAL;
 use crate::view::snapshot::{ViewSnapshot, build_snapshot};
 
-/// How long an edit waits before it is written out. Long enough to collapse a
-/// slider drag into one write, short enough that a crash loses little.
-pub const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
-
 /// The shared half of a running window.
 pub struct Shell {
     pub runtime: Runtime,
@@ -85,11 +81,10 @@ impl Shell {
         }
     }
 
-    /// Whether the session holds edits the disk does not have yet, which is
-    /// when a save is worth arming.
-    pub fn unsaved(&self) -> bool {
-        let state = self.runtime.state();
-        state.dirty || state.geometry_dirty
+    /// How long a save should wait from now, or None while the disk has
+    /// everything.
+    pub fn save_due_in(&self) -> Option<Duration> {
+        self.runtime.state().save_due_in()
     }
 
     /// Flush whatever the session has changed since the last save. Edits land

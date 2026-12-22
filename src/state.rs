@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::command_palette;
 use crate::domain::{
@@ -10,6 +11,13 @@ use crate::geometry::Geometry;
 use crate::pipewire_worker::{Command, Event as WorkerEvent};
 use crate::profile::{AppSettings, DeviceSettings, Pending, Profile, ProfileStore};
 use crate::store;
+
+/// How long an edit waits before it is written out. Long enough to collapse a
+/// slider drag into one write, short enough that a crash loses little.
+const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// How long a failed save waits for the next attempt.
+const SAVE_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// Row-collapse key for an application stream. Streams sharing an
 /// `app_identity()` collapse into one row; those without identifying
@@ -70,10 +78,12 @@ pub struct App {
     pub dirty: bool,
     /// Last-known window geometry, the header section of the state file.
     pub geometry: Geometry,
-    /// Set when `GeometryChanged` moves the stored values. Parallel to
-    /// `dirty` so a pure resize persists the header without re-snapshotting
-    /// device state.
-    pub geometry_dirty: bool,
+    /// The file is behind the profiles and geometry held here: the window
+    /// moved, or the last save failed. Parallel to `dirty`, which also has
+    /// live device state to fold into the profile first.
+    pub file_stale: bool,
+    /// Why the last save failed, until one succeeds.
+    pub save_error: Option<String>,
     /// Where to persist the unified state file. `None` disables on-disk
     /// persistence (tests, or environments missing XDG_CONFIG_HOME and HOME).
     pub store_path: Option<PathBuf>,
@@ -88,6 +98,17 @@ pub struct App {
 }
 
 impl App {
+    /// How long to wait before saving, or `None` when the file has everything.
+    pub fn save_due_in(&self) -> Option<Duration> {
+        if !self.dirty && !self.file_stale {
+            return None;
+        }
+        Some(match self.save_error {
+            Some(_) => SAVE_RETRY_DELAY,
+            None => AUTOSAVE_DELAY,
+        })
+    }
+
     /// Whether `section`'s column group is currently shown, per the live
     /// section filter (which mirrors the active profile).
     pub fn shows_section(&self, section: Section) -> bool {
@@ -328,7 +349,8 @@ fn boot_from(store_path: Option<PathBuf>) -> App {
         modal: None,
         dirty: false,
         geometry,
-        geometry_dirty: false,
+        file_stale: false,
+        save_error: None,
         store_path,
         palette: None,
         section_filter: SectionFilter::default(),
@@ -696,7 +718,7 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
             };
             if state.geometry != next {
                 state.geometry = next;
-                state.geometry_dirty = true;
+                state.file_stale = true;
             }
         }
         Message::TogglePalette => {
@@ -851,17 +873,15 @@ fn mark_dirty(state: &mut App) {
 }
 
 /// Flush uncommitted state to disk. `dirty` folds live state into the active
-/// profile before writing; `geometry_dirty` alone leaves the profiles as they
-/// are.
+/// profile before writing; `file_stale` alone leaves the profiles as they are.
 fn autosave(state: &mut App) {
-    if !state.dirty && !state.geometry_dirty {
+    if !state.dirty && !state.file_stale {
         return;
     }
     if state.dirty {
         snapshot_active_profile(state);
     }
     state.dirty = false;
-    state.geometry_dirty = false;
     persist_state(state);
 }
 
@@ -902,19 +922,37 @@ fn streams_to_save(state: &App) -> impl Iterator<Item = &AudioStream> {
     of(true).chain(of(false))
 }
 
-/// Write window + profiles to disk, surfacing IO errors in the status bar.
-/// No-op when `store_path` is unset.
+/// Write window + profiles to disk. What fails is left stale, for the next
+/// save to pick up. No-op when `store_path` is unset.
 fn persist_state(state: &mut App) {
-    let Some(path) = state.store_path.clone() else {
+    state.file_stale = false;
+    let Some(path) = state.store_path.as_deref() else {
         return;
     };
     let snapshot = store::State {
         window: state.geometry,
         profiles: state.profiles.clone(),
     };
-    if let Err(e) = store::save_to(&path, &snapshot) {
-        state.status = Some(format!("save state: {e:#}"));
+    let Err(e) = store::save_to(path, &snapshot) else {
+        state.save_error = None;
+        return;
+    };
+    state.file_stale = true;
+    let reason = root_cause(&e);
+    // Once per reason, since a save that fails is tried again and again.
+    if state.save_error.as_ref() != Some(&reason) {
+        eprintln!("save state: {e:#}");
+        state.save_error = Some(reason);
     }
+}
+
+/// What an error comes down to, without the steps that led there.
+fn root_cause(e: &dyn std::error::Error) -> String {
+    let mut cause = e;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
 }
 
 /// `node.name` of the current system-default device of `kind`, or `None`.
@@ -1432,7 +1470,8 @@ mod tests {
             modal: None,
             dirty: false,
             geometry: Geometry::default(),
-            geometry_dirty: false,
+            file_stale: false,
+            save_error: None,
             store_path: None,
             palette: None,
             section_filter: SectionFilter::default(),
@@ -2632,7 +2671,7 @@ mod tests {
     #[test]
     fn geometry_changed_with_new_values_dirties_state() {
         let mut state = boot_state();
-        assert!(!state.geometry_dirty);
+        assert!(!state.file_stale);
 
         update(
             &mut state,
@@ -2647,7 +2686,7 @@ mod tests {
         assert_eq!(state.geometry.width, 900);
         assert_eq!(state.geometry.height, 800);
         assert!(!state.geometry.maximized);
-        assert!(state.geometry_dirty);
+        assert!(state.file_stale);
     }
 
     #[test]
@@ -2665,11 +2704,11 @@ mod tests {
             },
         );
 
-        assert!(!state.geometry_dirty);
+        assert!(!state.file_stale);
     }
 
     #[test]
-    fn autosave_tick_clears_geometry_dirty_even_without_path() {
+    fn autosave_tick_clears_file_stale_even_without_path() {
         // No store_path: persistence is off but the dirty flag must still
         // clear so the tick doesn't retry forever.
         let mut state = boot_state();
@@ -2682,10 +2721,58 @@ mod tests {
                 fitted: false,
             },
         );
-        assert!(state.geometry_dirty);
+        assert!(state.file_stale);
 
         update(&mut state, Message::AutoSaveTick);
-        assert!(!state.geometry_dirty);
+        assert!(!state.file_stale);
+    }
+
+    /// A full disk or a folder that cannot be written passes. What was changed
+    /// meanwhile is still there to save once it has.
+    #[test]
+    fn a_change_that_could_not_be_saved_is_saved_later() {
+        let dir = std::env::temp_dir().join(format!(
+            "bnksound_state_retry_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // A file where the config folder should be, so nothing can go in it.
+        let folder = dir.join("bnksound");
+        std::fs::write(&folder, "").expect("write");
+        let path = folder.join("state.bin");
+
+        let mut state = boot_from(Some(path.clone()));
+        state
+            .streams
+            .insert(100, sink_stream(100, "alsa_output.usb"));
+        update(&mut state, Message::VolumeChanged(100, 0.5));
+        let soon = state.save_due_in().expect("an edit is due a save");
+        update(&mut state, Message::AutoSaveTick);
+        let later = state.save_due_in().expect("the edit is still due a save");
+        assert!(later > soon, "a save that keeps failing has to slow down");
+
+        // The same goes for what is saved on the spot.
+        update(&mut state, Message::OpenCreateProfileModal);
+        update(&mut state, Message::ModalNameChanged("Work".into()));
+        update(&mut state, Message::ModalConfirm);
+
+        std::fs::remove_file(&folder).expect("clear the way");
+        update(&mut state, Message::AutoSaveTick);
+        assert_eq!(state.save_due_in(), None, "the disk has everything");
+        let saved = store::load_from(&path).expect("load").profiles;
+        assert_eq!(saved, state.profiles);
+        assert!(saved.find("Work").is_some());
+        assert!(
+            saved
+                .profiles
+                .iter()
+                .any(|p| p.sinks.contains_key("alsa_output.usb")),
+            "the volume went with it"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2715,7 +2802,7 @@ mod tests {
         assert_eq!(loaded.window.width, 1024);
         assert_eq!(loaded.window.height, 768);
         assert!(loaded.window.maximized);
-        assert!(!state.geometry_dirty);
+        assert!(!state.file_stale);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -70,12 +70,11 @@ impl Runtime {
     /// Reduce one message and report whether the view needs a refresh.
     ///
     /// Two messages are quieter than the rest. A save tick changes what is
-    /// drawn only when it fails, and what it changes is the status line, so
-    /// that is what decides. A resize never changes what is drawn inside the
-    /// window at all.
+    /// drawn only when saving starts or stops failing. A resize never changes
+    /// what is drawn inside the window at all.
     pub fn dispatch(&mut self, message: Message) -> bool {
-        let status_before = match &message {
-            Message::AutoSaveTick => Some(self.state.status.clone()),
+        let error_before = match &message {
+            Message::AutoSaveTick => Some(self.state.save_error.clone()),
             _ => None,
         };
         let resized = matches!(message, Message::GeometryChanged { .. });
@@ -89,8 +88,8 @@ impl Runtime {
             self.worker.send(command);
         }
 
-        match status_before {
-            Some(before) => self.state.status != before,
+        match error_before {
+            Some(before) => self.state.save_error != before,
             None => !resized,
         }
     }
