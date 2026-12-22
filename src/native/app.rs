@@ -851,8 +851,13 @@ impl App {
                 }
                 if state == 1 {
                     self.key_press(code);
-                    // Arm repeat for keys the layout says repeat.
-                    let repeats = self.xkb.as_ref().is_some_and(|kb| kb.repeats(code));
+                    // Arm repeat for keys the layout says repeat. Not for one
+                    // pressed with Super, which would go on as the bare key
+                    // once Super came up.
+                    let repeats = self
+                        .xkb
+                        .as_ref()
+                        .is_some_and(|kb| kb.repeats(code) && !kb.logo_active());
                     if repeats && !self.repeat_period.is_zero() {
                         self.held_key = Some((code, Instant::now() + self.repeat_delay));
                     }
