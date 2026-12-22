@@ -1335,25 +1335,28 @@ fn consume_pending_for_stream(state: &mut App, stream_id: u32, out: &mut Vec<Com
     }
 }
 
-/// Move an idle row off node id `id`, which a new stream has been given. Ids
-/// are handed out from the bottom, so the row goes to the top of the range.
+/// Clear node id `id`, which a new stream has been given, of an idle row. The
+/// row moves if its app can still come back to it. Ids are handed out from the
+/// bottom, so it goes to the top of the range.
 fn make_room_for(state: &mut App, id: u32) {
-    if !state.tombstoned.contains(&id) {
+    if !state.tombstoned.remove(&id) {
         return;
     }
+    let row = state.streams.remove(&id);
+    let seq = state.app_order.remove(&id);
+    let Some(mut row) = row.filter(|row| row.app_identity().is_some()) else {
+        return;
+    };
     let Some(free) = (0..u32::MAX)
         .rev()
         .find(|free| !state.streams.contains_key(free))
     else {
         return;
     };
-    state.tombstoned.remove(&id);
-    if let Some(mut row) = state.streams.remove(&id) {
-        row.id = free;
-        state.streams.insert(free, row);
-        state.tombstoned.insert(free);
-    }
-    if let Some(seq) = state.app_order.remove(&id) {
+    row.id = free;
+    state.streams.insert(free, row);
+    state.tombstoned.insert(free);
+    if let Some(seq) = seq {
         state.app_order.insert(free, seq);
     }
 }
@@ -1581,6 +1584,24 @@ mod tests {
             assert!((row.average_volume() - 0.125).abs() < 1e-6, "{what}");
             assert_eq!(state.app_order.get(&idle), Some(&placed), "{what}");
         }
+    }
+
+    /// Nothing can be recognised as the return of a stream that never said what
+    /// app it was. Its row is not worth more than the id it sits on, or one that
+    /// plays now and then would leave another row behind each time.
+    #[test]
+    fn a_nameless_idle_row_gives_way_to_whatever_takes_its_id() {
+        let mut state = boot_state();
+        for _ in 0..3 {
+            for event in [
+                WorkerEvent::StreamAdded(app_stream(10)),
+                WorkerEvent::StreamRemoved(10),
+            ] {
+                update(&mut state, Message::Worker(Box::new(event)));
+            }
+        }
+        assert_eq!(state.streams.len(), 1);
+        assert_eq!(state.app_order.len(), 1);
     }
 
     /// An app can get the very id it had back. It is a new stream all the same,
