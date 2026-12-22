@@ -368,7 +368,9 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
             WorkerEvent::StreamAdded(s) | WorkerEvent::StreamUpdated(s) => {
                 // A fresh app stream matching a tombstoned row evicts the
                 // ghost (one row, not two) and inherits its slider/route
-                // state so in-session edits beat PipeWire's restore.
+                // state so in-session edits beat PipeWire's restore. An
+                // update can be the first to name the app, so it counts as
+                // fresh until it has.
                 // Ephemeral streams (libcanberra pings) MUST NOT evict:
                 // they share app_identity with the parent app, so a
                 // notification fired while a tab is tombstoned would wipe
@@ -379,6 +381,7 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
                 if matches!(s.kind, StreamKind::Application)
                     && !is_ephemeral(&s)
                     && let Some(new_key) = s.app_identity()
+                    && !is_playing(state, s.id, &new_key)
                 {
                     let stale: Vec<u32> = state
                         .tombstoned
@@ -1258,6 +1261,16 @@ fn consume_pending_for_stream(state: &mut App, stream_id: u32, out: &mut Vec<Com
     }
 }
 
+/// Whether stream `id` is live and already known to belong to app `key`.
+fn is_playing(state: &App, id: u32, key: &str) -> bool {
+    !state.tombstoned.contains(&id)
+        && state
+            .streams
+            .get(&id)
+            .and_then(AudioStream::app_identity)
+            .is_some_and(|known| known == key)
+}
+
 /// True for short-lived event sounds (libcanberra Notification/Event/Alarm
 /// pings), which skip the tombstone grace window.
 pub fn is_ephemeral(s: &AudioStream) -> bool {
@@ -1450,6 +1463,66 @@ mod tests {
         let live = state.streams.get(&11).expect("fresh row");
         assert!((live.average_volume() - 0.9).abs() < 1e-6);
         assert!(live.muted);
+    }
+
+    /// A closed stream's row waits for the app to come back. Another stream of
+    /// the same app that was playing all along is not it coming back.
+    #[test]
+    fn an_update_to_a_live_stream_leaves_a_closed_sibling_alone() {
+        let mut state = boot_state();
+        for (id, volume) in [(10, 0.1), (11, 1.0)] {
+            let mut s = app_stream(id);
+            s.binary = Some("firefox".into());
+            s.set_uniform_volume(volume);
+            update(
+                &mut state,
+                Message::Worker(Box::new(WorkerEvent::StreamAdded(s))),
+            );
+        }
+        update(
+            &mut state,
+            Message::Worker(Box::new(WorkerEvent::StreamRemoved(10))),
+        );
+
+        update(&mut state, Message::MuteToggled(11));
+        let echo = state.streams[&11].clone();
+        let commands = commands_for(
+            &mut state,
+            Message::Worker(Box::new(WorkerEvent::StreamUpdated(echo))),
+        );
+
+        assert!(commands.is_empty(), "{commands:?}");
+        let live = &state.streams[&11];
+        assert!(live.muted);
+        assert!((live.average_volume() - 1.0).abs() < 1e-6);
+        assert!(state.tombstoned.contains(&10), "the idle row stays");
+    }
+
+    /// What app a stream belongs to can arrive after the stream itself, and
+    /// the row it reclaims is only known then.
+    #[test]
+    fn a_stream_that_learns_its_app_late_still_reclaims_the_idle_row() {
+        let mut state = boot_state();
+        let mut old = app_stream(10);
+        old.binary = Some("firefox".into());
+        old.set_uniform_volume(0.3);
+        state.streams.insert(10, old);
+        state.tombstoned.insert(10);
+
+        let mut fresh = app_stream(11);
+        update(
+            &mut state,
+            Message::Worker(Box::new(WorkerEvent::StreamAdded(fresh.clone()))),
+        );
+        assert!(state.streams.contains_key(&10), "nothing to match on yet");
+
+        fresh.binary = Some("firefox".into());
+        update(
+            &mut state,
+            Message::Worker(Box::new(WorkerEvent::StreamUpdated(fresh))),
+        );
+        assert!(!state.streams.contains_key(&10));
+        assert!((state.streams[&11].average_volume() - 0.3).abs() < 1e-6);
     }
 
     #[test]
