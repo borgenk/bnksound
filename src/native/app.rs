@@ -1815,9 +1815,11 @@ impl App {
             self.shell.ui.dirty.mark_full();
         }
 
-        // Arm a save on the first edit the disk does not have yet.
-        if self.autosave_due.is_none() {
-            self.autosave_due = self.shell.save_due_in().map(|wait| now + wait);
+        // Arm a save on the first edit the disk does not have yet. It is due
+        // sooner than the retry of a failed save, and takes its place.
+        if let Some(wait) = self.shell.save_due_in() {
+            let due = now + wait;
+            self.autosave_due = Some(self.autosave_due.map_or(due, |armed| armed.min(due)));
         }
 
         // Paced by the frame callback. Changes that land while one is out,

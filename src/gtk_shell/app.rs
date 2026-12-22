@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4 as gtk;
 use gtk4::glib;
@@ -378,8 +378,8 @@ fn wire_focus(window: &gtk::ApplicationWindow, shell: &Rc<RefCell<Shell>>, redra
 struct Timers {
     shell: Rc<RefCell<Shell>>,
     frames: Rc<Frames>,
-    /// Whether a save is armed.
-    saving: Cell<bool>,
+    /// When the armed save is due.
+    save_due: Cell<Option<Instant>>,
     /// Whether the caret's blink timer is running.
     blinking: Cell<bool>,
 }
@@ -389,7 +389,7 @@ impl Timers {
         Rc::new(Timers {
             shell: Rc::clone(shell),
             frames: Rc::clone(frames),
-            saving: Cell::new(false),
+            save_due: Cell::new(None),
             blinking: Cell::new(false),
         })
     }
@@ -401,12 +401,16 @@ impl Timers {
             let shell = self.shell.borrow();
             (shell.save_due_in(), shell.ui.caret_blinking())
         };
+        // A new edit is due sooner than the retry of a failed save, which then
+        // finds nothing left to do.
         if let Some(wait) = save_due_in
-            && !self.saving.replace(true)
+            && let due = Instant::now() + wait
+            && self.save_due.get().is_none_or(|armed| due < armed)
         {
+            self.save_due.set(Some(due));
             let timers = Rc::clone(self);
             glib::timeout_add_local_once(wait, move || {
-                timers.saving.set(false);
+                timers.save_due.set(None);
                 timers.shell.borrow_mut().tick_autosave();
                 // A save that failed is due another attempt.
                 timers.arm();

@@ -3028,6 +3028,7 @@ mod tests {
         std::fs::remove_file(&folder).expect("clear the way");
         update(&mut state, Message::AutoSaveTick);
         assert_eq!(state.save_due_in(), None, "the disk has everything");
+        assert_eq!(state.save_error, None);
         let saved = store::load_from(&path).expect("load").profiles;
         assert_eq!(saved, state.profiles);
         assert!(saved.find("Work").is_some());
