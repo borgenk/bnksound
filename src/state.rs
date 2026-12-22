@@ -412,7 +412,7 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
                 // notification fired while a tab is tombstoned would wipe
                 // the idle row, then die via !should_tombstone, leaving
                 // the user with no row.
-                let mut inherit: Option<(f32, bool, Option<String>)> = None;
+                let mut inherit: Option<(Option<f32>, Option<bool>, Option<String>)> = None;
                 let mut inherit_seq: Option<u64> = None;
                 if matches!(s.kind, StreamKind::Application)
                     && !is_ephemeral(&s)
@@ -435,9 +435,12 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
                         if inherit.is_none()
                             && let Some(ghost) = state.streams.get(&tid)
                         {
+                            // Its stream may have closed before it had a
+                            // volume or a mute to pass on.
+                            let known = !ghost.channel_volumes.is_empty();
                             inherit = Some((
-                                ghost.average_volume(),
-                                ghost.muted,
+                                known.then(|| ghost.average_volume()),
+                                (known || ghost.muted).then_some(ghost.muted),
                                 ghost.target_sink_name.clone(),
                             ));
                         }
@@ -477,18 +480,24 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
                     // Apply locally first so the UI doesn't wait for the
                     // Props roundtrip.
                     if let Some(target) = state.streams.get_mut(&new_id) {
-                        target.set_uniform_volume(volume);
-                        target.muted = muted;
+                        if let Some(volume) = volume {
+                            target.set_uniform_volume(volume);
+                        }
+                        target.muted = muted.unwrap_or(target.muted);
                         target.target_sink_name = target_sink_name.clone();
                     }
-                    out.push(Command::SetVolume {
-                        node_id: new_id,
-                        volume,
-                    });
-                    out.push(Command::SetMute {
-                        node_id: new_id,
-                        mute: muted,
-                    });
+                    if let Some(volume) = volume {
+                        out.push(Command::SetVolume {
+                            node_id: new_id,
+                            volume,
+                        });
+                    }
+                    if let Some(mute) = muted {
+                        out.push(Command::SetMute {
+                            node_id: new_id,
+                            mute,
+                        });
+                    }
                     // Only replay a pin; replaying `None` would clear the
                     // route the fresh stream came back with.
                     if target_sink_name.is_some() {
@@ -1604,6 +1613,42 @@ mod tests {
         assert_eq!(state.streams.len(), 1);
         assert!(state.tombstoned.is_empty());
         assert_eq!(state.app_order.len(), 1);
+    }
+
+    /// A stream has no volume until the session manager gives it one, and can
+    /// close before that. Its row knows of nothing to pass on.
+    #[test]
+    fn a_volume_that_was_never_known_is_not_passed_on() {
+        for id in [10, 11] {
+            let mut state = boot_state();
+            let mut game = app_stream(10);
+            game.binary = Some("game".into());
+            game.channel_volumes.clear();
+            for event in [
+                WorkerEvent::StreamAdded(game.clone()),
+                WorkerEvent::StreamRemoved(10),
+            ] {
+                update(&mut state, Message::Worker(Box::new(event)));
+            }
+
+            game.id = id;
+            let back = Message::Worker(Box::new(WorkerEvent::StreamAdded(game.clone())));
+            assert_eq!(commands_for(&mut state, back), [], "back as {id}");
+            assert_eq!(state.streams[&id], game);
+
+            // What is set on the row is known, whatever the stream had.
+            update(
+                &mut state,
+                Message::Worker(Box::new(WorkerEvent::StreamRemoved(id))),
+            );
+            update(&mut state, Message::MuteToggled(id));
+            let back = Message::Worker(Box::new(WorkerEvent::StreamAdded(game)));
+            let mute = Command::SetMute {
+                node_id: id,
+                mute: true,
+            };
+            assert_eq!(commands_for(&mut state, back), [mute], "back as {id}");
+        }
     }
 
     #[test]
