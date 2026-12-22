@@ -232,6 +232,8 @@ struct Graph {
     // on the matching source.
     default_source_name: DefaultNodeName,
     default_meta: DefaultMetaSlot,
+    /// Targets set on streams that arrived before the metadata did, by node id.
+    waiting_targets: Rc<RefCell<HashMap<u32, Option<String>>>>,
 }
 
 impl Graph {
@@ -246,6 +248,7 @@ impl Graph {
         drop(self.default_meta.take());
         self.default_name.take();
         self.default_source_name.take();
+        self.waiting_targets.take();
     }
 
     /// Bind a new global. One binder per type; each decides what to ignore.
@@ -266,15 +269,26 @@ impl Graph {
                 Rc::clone(&self.bound),
                 evt_tx.clone(),
             ),
-            ObjectType::Metadata => default_meta::bind_default_meta(
-                registry,
-                obj,
-                Rc::clone(&self.bound),
-                Rc::clone(&self.default_name),
-                Rc::clone(&self.default_source_name),
-                Rc::clone(&self.default_meta),
-                evt_tx.clone(),
-            ),
+            ObjectType::Metadata => {
+                default_meta::bind_default_meta(
+                    registry,
+                    obj,
+                    Rc::clone(&self.bound),
+                    Rc::clone(&self.default_name),
+                    Rc::clone(&self.default_source_name),
+                    Rc::clone(&self.default_meta),
+                    evt_tx.clone(),
+                );
+                if self.default_meta.borrow().is_some() {
+                    for (node_id, sink_node_name) in self.waiting_targets.take() {
+                        let target = Command::SetStreamTarget {
+                            node_id,
+                            sink_node_name,
+                        };
+                        self.apply(target, evt_tx);
+                    }
+                }
+            }
             ObjectType::Device => device::bind_device(
                 registry,
                 obj,
@@ -304,6 +318,7 @@ impl Graph {
         if self.bound.borrow_mut().remove(&id).is_some() {
             let _ = evt_tx.send(Event::StreamRemoved(id));
         }
+        self.waiting_targets.borrow_mut().remove(&id);
         self.clients.borrow_mut().remove(&id);
         self.devices.borrow_mut().remove(&id);
         // `default` metadata going away: drop the proxy and clear cached names
@@ -354,6 +369,17 @@ impl Graph {
                     evt_tx,
                 ),
             ),
+            Command::SetStreamTarget {
+                node_id,
+                sink_node_name,
+            } if self.default_meta.borrow().is_none()
+                && self.bound.borrow().contains_key(&node_id) =>
+            {
+                self.waiting_targets
+                    .borrow_mut()
+                    .insert(node_id, sink_node_name);
+                return;
+            }
             Command::SetStreamTarget {
                 node_id,
                 sink_node_name,

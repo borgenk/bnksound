@@ -1308,7 +1308,8 @@ struct Handover {
 /// A stream that closed is not the one that comes back, so it takes over what
 /// the row shows, and in-session edits beat PipeWire's restore. A stream that
 /// went out of sight with the connection is, and has its settings already. It
-/// takes over only what was changed on the row since.
+/// takes over only what was changed on the row since, and its pin, which the
+/// session manager does not remember.
 ///
 /// Ephemeral streams (libcanberra pings) take over nothing: they share
 /// app_identity with the parent app, so a notification fired while a tab is
@@ -1345,7 +1346,8 @@ fn take_over_idle_row(state: &mut App, s: &AudioStream) -> Handover {
         return Handover {
             volume: (row.channel_volumes != seen.channel_volumes).then(|| row.average_volume()),
             muted: (row.muted != seen.muted).then_some(row.muted),
-            target: (row.target_sink_name != seen.target_sink_name).then_some(row.target_sink_name),
+            target: (row.target_sink_name.is_some() || seen.target_sink_name.is_some())
+                .then_some(row.target_sink_name),
             seq,
         };
     }
@@ -1874,6 +1876,33 @@ mod tests {
         };
         assert_eq!(commands, [mute]);
         assert_eq!(state.streams[&10].channel_volumes, [1.0, 0.2]);
+    }
+
+    /// The session manager remembers volumes but not a pin made here, so a pin
+    /// has to be put back, and one taken off meanwhile has to stay off.
+    #[test]
+    fn a_pin_is_put_back_after_a_lost_connection() {
+        for unpinned in [false, true] {
+            let mut state = boot_state();
+            let mut s = firefox(10, [1.0, 0.2], false);
+            s.target_sink_name = Some("alsa_output.usb".into());
+            for event in [WorkerEvent::StreamAdded(s), WorkerEvent::Disconnected] {
+                update(&mut state, Message::Worker(Box::new(event)));
+            }
+            if unpinned {
+                update(&mut state, Message::ClearStreamTarget(10));
+            }
+
+            let back = WorkerEvent::StreamAdded(firefox(30, [1.0, 0.2], false));
+            let target = (!unpinned).then(|| "alsa_output.usb".to_string());
+            let pin = Command::SetStreamTarget {
+                node_id: 30,
+                sink_node_name: target.clone(),
+            };
+            let commands = commands_for(&mut state, Message::Worker(Box::new(back)));
+            assert_eq!(commands, [pin], "unpinned: {unpinned}");
+            assert_eq!(state.streams[&30].target_sink_name, target);
+        }
     }
 
     /// A tab that was closed before the connection went is still closed after

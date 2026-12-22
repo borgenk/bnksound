@@ -320,3 +320,45 @@ fn the_worker_follows_pipewire_across_a_restart() {
         mixer.worker.send(Command::Shutdown);
     });
 }
+
+/// Whether the session has an app pinned to the sink.
+fn pinned() -> bool {
+    let listing = Process::new("pw-metadata")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .any(|line| line.contains("target.object") && line.contains(SINK))
+}
+
+/// A pin lives with the session manager, which has to be there to take it. The
+/// app it is for can be back first.
+#[test]
+#[ignore = "needs pipewire and wireplumber; run with make test-pipewire"]
+fn a_pin_is_back_after_a_restart() {
+    Session::run("a_pin_is_back_after_a_restart", |session| {
+        let mut mixer = Mixer::new();
+        let pipewire = session.pipewire();
+        let manager = Running::start(&mut Process::new("wireplumber"));
+        let player = session.player();
+        mixer.follow("app and sink", |m| {
+            m.sink().is_some_and(|sink| m.hears(sink.id)) && m.playing().len() == 1
+        });
+        let pin = Message::SetStreamTarget {
+            app_id: mixer.playing()[0].id,
+            sink_id: mixer.sink().unwrap().id,
+        };
+        mixer.act(pin);
+        mixer.follow("pin", |_| pinned());
+
+        drop((pipewire, manager, player));
+        mixer.follow("end of the daemon", |m| m.app.offline);
+        let _pipewire = session.pipewire();
+        let _player = session.player();
+        mixer.follow("app without a session manager", |m| m.playing().len() == 1);
+        let _manager = Running::start(&mut Process::new("wireplumber"));
+        mixer.follow("pin on the app that came back", |_| pinned());
+        mixer.worker.send(Command::Shutdown);
+    });
+}
