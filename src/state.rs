@@ -52,6 +52,9 @@ pub struct App {
     /// doesn't inherit a seq from an evicted tombstone; wrapping is fine.
     pub app_seq: u64,
     pub status: Option<String>,
+    /// PipeWire cannot be reached, so there is nothing to mix until the worker
+    /// has it back.
+    pub offline: bool,
     pub profiles: ProfileStore,
     /// Active-profile entries with no matching live stream at apply time.
     /// Consumed as matching streams arrive; cleared on profile switch or
@@ -319,6 +322,7 @@ fn boot_from(store_path: Option<PathBuf>) -> App {
         app_order: BTreeMap::new(),
         app_seq: 0,
         status: load_err,
+        offline: false,
         profiles,
         pending: Pending::default(),
         modal: None,
@@ -480,6 +484,8 @@ pub fn update(state: &mut App, message: Message, out: &mut Vec<Command>) {
                     state.app_order.remove(&id);
                 }
             }
+            WorkerEvent::Connected => state.offline = false,
+            WorkerEvent::Disconnected => state.offline = true,
             WorkerEvent::Error(msg) => {
                 state.status = Some(msg);
             }
@@ -1420,6 +1426,7 @@ mod tests {
             app_order: BTreeMap::new(),
             app_seq: 0,
             status: None,
+            offline: false,
             profiles: ProfileStore::default(),
             pending: Pending::default(),
             modal: None,

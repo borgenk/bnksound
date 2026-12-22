@@ -18,23 +18,31 @@
 //!
 //! Each child module owns one registry-global type and its writes:
 //! [`node`], [`device`], [`client`], [`default_meta`], [`volume`],
-//! [`monitor`]. `run` owns the shared maps and dispatches each global to
-//! the matching `bind_*`.
+//! [`monitor`]. `Graph` holds the shared maps, and `Connection` dispatches
+//! each global to the matching `bind_*`.
+//!
+//! The thread outlives any one connection. When PipeWire is not there, or
+//! goes away, `run` empties the graph and tries again until it is back.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use libspa::pod::serialize::GenError;
+use libspa::utils::dict::DictRef;
 use pipewire as pw;
 use pw::context::ContextRc;
-use pw::core::CoreRc;
+use pw::core::{CoreRc, PW_ID_CORE};
+use pw::main_loop::MainLoopRc;
 use pw::node::{Node, NodeListener};
 use pw::properties::properties;
 use pw::proxy::ProxyListener;
+use pw::registry::{GlobalObject, RegistryRc};
 use pw::types::ObjectType;
 
 use crate::bus::Sender as BusSender;
@@ -129,6 +137,11 @@ pub enum Event {
     StreamAdded(Stream),
     StreamUpdated(Stream),
     StreamRemoved(u32),
+    /// PipeWire answered, and its streams follow.
+    Connected,
+    /// PipeWire cannot be reached. Every stream it had has been removed, and
+    /// the worker keeps trying.
+    Disconnected,
     Error(String),
 }
 
@@ -207,6 +220,230 @@ pub(crate) type DeviceMap = Rc<RefCell<HashMap<u32, device::BoundDevice>>>;
 pub(crate) type DefaultNodeName = Rc<RefCell<Option<String>>>;
 pub(crate) type DefaultMetaSlot = Rc<RefCell<Option<default_meta::DefaultMeta>>>;
 
+/// What is bound on the current connection, shared between its listeners and
+/// the command handler. Empty while there is no connection.
+#[derive(Clone, Default)]
+struct Graph {
+    bound: BoundMap,
+    clients: ClientMap,
+    devices: DeviceMap,
+    default_name: DefaultNodeName,
+    // node.name of the current `default.audio.source`; drives `is_default`
+    // on the matching source.
+    default_source_name: DefaultNodeName,
+    default_meta: DefaultMetaSlot,
+}
+
+impl Graph {
+    /// Let go of everything a connection had bound, and say which streams went
+    /// with it. The proxies have to be gone before their core is.
+    fn clear(&self, evt_tx: &BusSender<Event>) {
+        // Each map is emptied before what was in it drops, since a listener
+        // that runs during the teardown may look at them.
+        let bound = self.bound.take();
+        for id in bound.keys() {
+            let _ = evt_tx.send(Event::StreamRemoved(*id));
+        }
+        drop(bound);
+        drop(self.clients.take());
+        drop(self.devices.take());
+        drop(self.default_meta.take());
+        self.default_name.take();
+        self.default_source_name.take();
+    }
+
+    /// Bind a new global. One binder per type; each decides what to ignore.
+    fn bind(
+        &self,
+        registry: &RegistryRc,
+        obj: &GlobalObject<&DictRef>,
+        core: &CoreRc,
+        meter_core: &CoreRc,
+        pool: &Arc<PeakPool>,
+        evt_tx: &BusSender<Event>,
+    ) {
+        match obj.type_ {
+            ObjectType::Client => client::bind_client(
+                registry,
+                obj,
+                Rc::clone(&self.clients),
+                Rc::clone(&self.bound),
+                evt_tx.clone(),
+            ),
+            ObjectType::Metadata => default_meta::bind_default_meta(
+                registry,
+                obj,
+                Rc::clone(&self.bound),
+                Rc::clone(&self.default_name),
+                Rc::clone(&self.default_source_name),
+                Rc::clone(&self.default_meta),
+                evt_tx.clone(),
+            ),
+            ObjectType::Device => device::bind_device(
+                registry,
+                obj,
+                Rc::clone(&self.devices),
+                Rc::clone(&self.bound),
+                core,
+                evt_tx.clone(),
+            ),
+            ObjectType::Node => node::bind_node(
+                registry,
+                obj,
+                Rc::clone(&self.bound),
+                Rc::clone(&self.clients),
+                Rc::clone(&self.devices),
+                Rc::clone(&self.default_name),
+                Rc::clone(&self.default_source_name),
+                meter_core,
+                pool,
+                evt_tx.clone(),
+            ),
+            _ => {}
+        }
+    }
+
+    /// A global is gone from the server.
+    fn remove(&self, id: u32, evt_tx: &BusSender<Event>) {
+        if self.bound.borrow_mut().remove(&id).is_some() {
+            let _ = evt_tx.send(Event::StreamRemoved(id));
+        }
+        self.clients.borrow_mut().remove(&id);
+        self.devices.borrow_mut().remove(&id);
+        // `default` metadata going away: drop the proxy and clear cached names
+        // so devices fall back to non-default.
+        if self
+            .default_meta
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.id == id)
+        {
+            *self.default_meta.borrow_mut() = None;
+            *self.default_name.borrow_mut() = None;
+            *self.default_source_name.borrow_mut() = None;
+            default_meta::refresh_default_marks(&self.bound, StreamKind::Sink, &None, evt_tx);
+            default_meta::refresh_default_marks(&self.bound, StreamKind::Source, &None, evt_tx);
+        }
+    }
+
+    /// Carry out one command, reporting what could not be done.
+    fn apply(&self, cmd: Command, evt_tx: &BusSender<Event>) {
+        let (what, done) = match cmd {
+            Command::SetVolume { node_id, volume } => (
+                "set volume",
+                volume::apply_volume(&self.bound, &self.devices, node_id, volume),
+            ),
+            Command::SetMute { node_id, mute } => {
+                ("set mute", volume::apply_mute(&self.bound, node_id, mute))
+            }
+            Command::SetDefaultSink { node_name } => (
+                "set default sink",
+                default_meta::apply_default(
+                    &self.default_meta,
+                    &self.default_name,
+                    &self.bound,
+                    StreamKind::Sink,
+                    &node_name,
+                    evt_tx,
+                ),
+            ),
+            Command::SetDefaultSource { node_name } => (
+                "set default source",
+                default_meta::apply_default(
+                    &self.default_meta,
+                    &self.default_source_name,
+                    &self.bound,
+                    StreamKind::Source,
+                    &node_name,
+                    evt_tx,
+                ),
+            ),
+            Command::SetStreamTarget {
+                node_id,
+                sink_node_name,
+            } => (
+                "set stream target",
+                default_meta::apply_stream_target(
+                    &self.default_meta,
+                    node_id,
+                    sink_node_name.as_deref(),
+                ),
+            ),
+            Command::Shutdown => return,
+        };
+        if let Err(e) = done {
+            let _ = evt_tx.send(Event::Error(format!("{what}: {e:#}")));
+        }
+    }
+}
+
+/// One session with PipeWire, from the handshake until it drops.
+///
+/// It takes two connections, one that follows the graph and one that owns the
+/// meters' streams. The server stops reading a client while it waits for
+/// another to answer on its behalf. When the session manager starts, it
+/// configures the meters while the worker binds the metadata it provides. On
+/// one connection each would be waiting for the other, unread, and nothing on
+/// the desktop could be linked until one of them quit.
+///
+/// Fields drop in order: a listener before the object it listens to, and the
+/// cores, which free what is left, last.
+struct Connection {
+    _registry_listener: pw::registry::Listener,
+    _registry: RegistryRc,
+    _core_listeners: [pw::core::Listener; 2],
+    _cores: [CoreRc; 2],
+}
+
+impl Connection {
+    /// Connect and start filling `graph`. The loop quits when the connection
+    /// is lost.
+    fn open(
+        main_loop: &MainLoopRc,
+        context: &ContextRc,
+        graph: &Graph,
+        pool: &Arc<PeakPool>,
+        evt_tx: &BusSender<Event>,
+    ) -> Result<Connection> {
+        let core = connect(context)?;
+        let meter_core = connect(context)?;
+        let core_listeners = [&core, &meter_core].map(|core| quit_when_lost(core, main_loop));
+        let registry = core.get_registry_rc().map_err(|source| Error::PwInit {
+            stage: "get Registry",
+            source,
+        })?;
+
+        let registry_weak = registry.downgrade();
+        let registry_listener = registry
+            .add_listener_local()
+            .global({
+                let graph = graph.clone();
+                let core = core.clone();
+                let meter_core = meter_core.clone();
+                let pool = Arc::clone(pool);
+                let evt_tx = evt_tx.clone();
+                move |obj| {
+                    if let Some(registry) = registry_weak.upgrade() {
+                        graph.bind(&registry, obj, &core, &meter_core, &pool, &evt_tx);
+                    }
+                }
+            })
+            .global_remove({
+                let graph = graph.clone();
+                let evt_tx = evt_tx.clone();
+                move |id| graph.remove(id, &evt_tx)
+            })
+            .register();
+
+        Ok(Connection {
+            _registry_listener: registry_listener,
+            _registry: registry,
+            _core_listeners: core_listeners,
+            _cores: [core, meter_core],
+        })
+    }
+}
+
 fn connect(context: &ContextRc) -> Result<CoreRc> {
     let properties = properties! {
         *pw::keys::APP_NAME => "BNK Sound",
@@ -220,6 +457,28 @@ fn connect(context: &ContextRc) -> Result<CoreRc> {
         })
 }
 
+/// Quit the loop when the connection behind `core` is lost.
+fn quit_when_lost(core: &CoreRc, main_loop: &MainLoopRc) -> pw::core::Listener {
+    let main_loop = main_loop.downgrade();
+    core.add_listener_local()
+        .error(move |id, _seq, res, _message| {
+            // A broken pipe on the core is the connection itself. Any other
+            // error is about one request and leaves it standing.
+            let code = io::Error::from_raw_os_error(-res).kind();
+            if id == PW_ID_CORE
+                && code == io::ErrorKind::BrokenPipe
+                && let Some(main_loop) = main_loop.upgrade()
+            {
+                main_loop.quit();
+            }
+        })
+        .register()
+}
+
+/// Pause between two attempts to reach PipeWire. A restart is over well within
+/// it, and a failed attempt costs one connect call.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
 fn run(
     cmd_rx: pw::channel::Receiver<Command>,
     evt_tx: BusSender<Event>,
@@ -227,7 +486,7 @@ fn run(
 ) -> Result<()> {
     pw::init();
 
-    let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(|source| Error::PwInit {
+    let main_loop = MainLoopRc::new(None).map_err(|source| Error::PwInit {
         stage: "create MainLoop",
         source,
     })?;
@@ -235,177 +494,62 @@ fn run(
         stage: "create Context",
         source,
     })?;
-    // One connection follows the graph and one owns the meters' streams. The
-    // server stops reading a client while it waits for another to answer on its
-    // behalf. When the session manager starts, it configures the meters while
-    // the worker binds the metadata it provides. On one connection each would be
-    // waiting for the other, unread, and nothing on the desktop could be linked
-    // until one of them quit.
-    let core = connect(&context)?;
-    let meter_core = connect(&context)?;
-    let registry = core.get_registry_rc().map_err(|source| Error::PwInit {
-        stage: "get Registry",
-        source,
-    })?;
+    let graph = Graph::default();
 
-    let bound: BoundMap = Rc::new(RefCell::new(HashMap::new()));
-    let clients: ClientMap = Rc::new(RefCell::new(HashMap::new()));
-    let devices: DeviceMap = Rc::new(RefCell::new(HashMap::new()));
-    let default_name: DefaultNodeName = Rc::new(RefCell::new(None));
-    // node.name of the current `default.audio.source`; drives `is_default`
-    // on the matching source.
-    let default_source_name: DefaultNodeName = Rc::new(RefCell::new(None));
-    let default_meta: DefaultMetaSlot = Rc::new(RefCell::new(None));
-
-    let registry_weak = registry.downgrade();
-    let core_for_global = core.clone();
-    let pool_for_global = Arc::clone(&pool);
-    let bound_for_global = Rc::clone(&bound);
-    let clients_for_global = Rc::clone(&clients);
-    let devices_for_global = Rc::clone(&devices);
-    let default_name_for_global = Rc::clone(&default_name);
-    let default_source_name_for_global = Rc::clone(&default_source_name);
-    let default_meta_for_global = Rc::clone(&default_meta);
-    let evt_for_global = evt_tx.clone();
-    let _registry_listener = registry
-        .add_listener_local()
-        .global(move |obj| {
-            let Some(registry) = registry_weak.upgrade() else {
-                return;
-            };
-
-            // One registry global, one binder; each `bind_*` decides what
-            // to ignore.
-            match obj.type_ {
-                ObjectType::Client => client::bind_client(
-                    &registry,
-                    obj,
-                    Rc::clone(&clients_for_global),
-                    Rc::clone(&bound_for_global),
-                    evt_for_global.clone(),
-                ),
-                ObjectType::Metadata => default_meta::bind_default_meta(
-                    &registry,
-                    obj,
-                    Rc::clone(&bound_for_global),
-                    Rc::clone(&default_name_for_global),
-                    Rc::clone(&default_source_name_for_global),
-                    Rc::clone(&default_meta_for_global),
-                    evt_for_global.clone(),
-                ),
-                ObjectType::Device => device::bind_device(
-                    &registry,
-                    obj,
-                    Rc::clone(&devices_for_global),
-                    Rc::clone(&bound_for_global),
-                    &core_for_global,
-                    evt_for_global.clone(),
-                ),
-                ObjectType::Node => node::bind_node(
-                    &registry,
-                    obj,
-                    Rc::clone(&bound_for_global),
-                    Rc::clone(&clients_for_global),
-                    Rc::clone(&devices_for_global),
-                    Rc::clone(&default_name_for_global),
-                    Rc::clone(&default_source_name_for_global),
-                    &meter_core,
-                    &pool_for_global,
-                    evt_for_global.clone(),
-                ),
-                _ => {}
-            }
-        })
-        .global_remove({
-            let bound = Rc::clone(&bound);
-            let clients = Rc::clone(&clients);
-            let devices = Rc::clone(&devices);
-            let default_name = Rc::clone(&default_name);
-            let default_source_name = Rc::clone(&default_source_name);
-            let default_meta = Rc::clone(&default_meta);
-            let evt_tx = evt_tx.clone();
-            move |id| {
-                if bound.borrow_mut().remove(&id).is_some() {
-                    let _ = evt_tx.send(Event::StreamRemoved(id));
+    // Attached for the life of the thread, so a shutdown is heard while there
+    // is no connection too.
+    let shutdown = Rc::new(Cell::new(false));
+    let _cmd_recv = cmd_rx.attach(main_loop.loop_(), {
+        let main_loop = main_loop.downgrade();
+        let shutdown = Rc::clone(&shutdown);
+        let graph = graph.clone();
+        let evt_tx = evt_tx.clone();
+        move |cmd| {
+            if cmd == Command::Shutdown {
+                shutdown.set(true);
+                if let Some(main_loop) = main_loop.upgrade() {
+                    main_loop.quit();
                 }
-                clients.borrow_mut().remove(&id);
-                devices.borrow_mut().remove(&id);
-                // `default` metadata going away: drop the proxy and clear
-                // cached names so devices fall back to non-default.
-                if default_meta.borrow().as_ref().is_some_and(|m| m.id == id) {
-                    *default_meta.borrow_mut() = None;
-                    *default_name.borrow_mut() = None;
-                    *default_source_name.borrow_mut() = None;
-                    default_meta::refresh_default_marks(&bound, StreamKind::Sink, &None, &evt_tx);
-                    default_meta::refresh_default_marks(&bound, StreamKind::Source, &None, &evt_tx);
-                }
-            }
-        })
-        .register();
-
-    let main_loop_weak = main_loop.downgrade();
-    let bound_for_cmd = Rc::clone(&bound);
-    let devices_for_cmd = Rc::clone(&devices);
-    let default_meta_for_cmd = Rc::clone(&default_meta);
-    let default_name_for_cmd = Rc::clone(&default_name);
-    let default_source_name_for_cmd = Rc::clone(&default_source_name);
-    let evt_for_cmd = evt_tx.clone();
-    let _cmd_recv = cmd_rx.attach(main_loop.loop_(), move |cmd| match cmd {
-        Command::SetVolume { node_id, volume } => {
-            if let Err(e) = volume::apply_volume(&bound_for_cmd, &devices_for_cmd, node_id, volume)
-            {
-                let _ = evt_for_cmd.send(Event::Error(format!("set volume: {e:#}")));
+            } else {
+                graph.apply(cmd, &evt_tx);
             }
         }
-        Command::SetMute { node_id, mute } => {
-            if let Err(e) = volume::apply_mute(&bound_for_cmd, node_id, mute) {
-                let _ = evt_for_cmd.send(Event::Error(format!("set mute: {e:#}")));
-            }
-        }
-        Command::SetDefaultSink { node_name } => {
-            if let Err(e) = default_meta::apply_default(
-                &default_meta_for_cmd,
-                &default_name_for_cmd,
-                &bound_for_cmd,
-                StreamKind::Sink,
-                &node_name,
-                &evt_for_cmd,
-            ) {
-                let _ = evt_for_cmd.send(Event::Error(format!("set default sink: {e:#}")));
-            }
-        }
-        Command::SetDefaultSource { node_name } => {
-            if let Err(e) = default_meta::apply_default(
-                &default_meta_for_cmd,
-                &default_source_name_for_cmd,
-                &bound_for_cmd,
-                StreamKind::Source,
-                &node_name,
-                &evt_for_cmd,
-            ) {
-                let _ = evt_for_cmd.send(Event::Error(format!("set default source: {e:#}")));
-            }
-        }
-        Command::SetStreamTarget {
-            node_id,
-            sink_node_name,
-        } => {
-            if let Err(e) = default_meta::apply_stream_target(
-                &default_meta_for_cmd,
-                node_id,
-                sink_node_name.as_deref(),
-            ) {
-                let _ = evt_for_cmd.send(Event::Error(format!("set stream target: {e:#}")));
-            }
-        }
-        Command::Shutdown => {
-            if let Some(ml) = main_loop_weak.upgrade() {
-                ml.quit();
+    });
+    let retry = main_loop.loop_().add_timer({
+        let main_loop = main_loop.downgrade();
+        move |_| {
+            if let Some(main_loop) = main_loop.upgrade() {
+                main_loop.quit();
             }
         }
     });
 
-    main_loop.run();
+    let mut told = false;
+    while !shutdown.get() {
+        if let Ok(connection) = Connection::open(&main_loop, &context, &graph, &pool, &evt_tx) {
+            let _ = evt_tx.send(Event::Connected);
+            told = false;
+            main_loop.run();
+            graph.clear(&evt_tx);
+            drop(connection);
+        }
+        if shutdown.get() {
+            break;
+        }
+        // Once per outage. The attempts that follow have nothing new to say.
+        if !told {
+            told = true;
+            let _ = evt_tx.send(Event::Disconnected);
+        }
+        retry
+            .update_timer(Some(RETRY_DELAY), None)
+            .into_result()
+            .map_err(|source| Error::PwInit {
+                stage: "arm the retry timer",
+                source: pw::Error::SpaError(source),
+            })?;
+        main_loop.run();
+    }
 
     Ok(())
 }

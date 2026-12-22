@@ -232,6 +232,7 @@ mod tests {
             app_order: BTreeMap::new(),
             app_seq: 0,
             status: None,
+            offline: false,
             profiles: ProfileStore::default(),
             pending: Pending::default(),
             modal: None,

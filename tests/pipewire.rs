@@ -206,3 +206,63 @@ fn apps_are_heard_when_the_session_manager_starts_last() {
         },
     );
 }
+
+/// The worker can be up before PipeWire is, and outlives it. After a restart it
+/// has the new daemon's streams, its meters run and its commands arrive.
+#[test]
+#[ignore = "needs pipewire and wireplumber; run with make test-pipewire"]
+fn the_worker_follows_pipewire_across_a_restart() {
+    Session::run("the_worker_follows_pipewire_across_a_restart", |session| {
+        let (worker, events, pool) = worker();
+        wait_for(&events, "word that PipeWire is missing", |event| {
+            matches!(event, Event::Disconnected).then_some(())
+        });
+
+        let mut lost = Vec::new();
+        for round in ["first", "second"] {
+            let pipewire = session.pipewire();
+            // All at once, as the clients of a restarted daemon arrive.
+            let manager = Running::start(&mut Process::new("wireplumber"));
+            let players = [(); 3].map(|()| session.player());
+
+            let mut live = Vec::new();
+            let sink = wait_for(&events, &format!("{round} sink"), |event| {
+                if let Event::StreamAdded(s) = &event {
+                    live.push(s.id);
+                }
+                sink_added(event)
+            });
+            wait_until(&format!("sound on the {round} sink"), || {
+                let mut heard = false;
+                pool.drain(|node, _| heard |= node == sink.id);
+                heard
+            });
+            worker.send(Command::SetMute {
+                node_id: sink.id,
+                mute: true,
+            });
+            wait_for(&events, &format!("mute of the {round} sink"), |event| {
+                match event {
+                    Event::StreamAdded(s) => live.push(s.id),
+                    Event::StreamUpdated(s) if s.id == sink.id && s.muted => return Some(()),
+                    _ => {}
+                }
+                None
+            });
+
+            drop((pipewire, manager, players));
+            wait_for(&events, &format!("end of the {round} daemon"), |event| {
+                match event {
+                    Event::StreamAdded(s) => live.push(s.id),
+                    Event::StreamRemoved(id) => live.retain(|known| *known != id),
+                    Event::Disconnected => return Some(()),
+                    _ => {}
+                }
+                None
+            });
+            lost.push(live);
+        }
+        assert_eq!(lost, [[0_u32; 0]; 2], "streams that outlived their daemon");
+        worker.send(Command::Shutdown);
+    });
+}
