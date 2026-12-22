@@ -843,10 +843,9 @@ fn mark_dirty(state: &mut App) {
     }
 }
 
-/// Flush uncommitted state to disk. `dirty` re-snapshots the active
-/// profile before writing; `geometry_dirty` writes the header alone, so a
-/// resize before any stream connects can't clobber saved presets with an
-/// empty snapshot.
+/// Flush uncommitted state to disk. `dirty` folds live state into the active
+/// profile before writing; `geometry_dirty` alone leaves the profiles as they
+/// are.
 fn autosave(state: &mut App) {
     if !state.dirty && !state.geometry_dirty {
         return;
@@ -865,14 +864,16 @@ fn snapshot_active_profile(state: &mut App) {
     let Some(active_name) = state.profiles.active.clone() else {
         return;
     };
-    let snap = Profile::snapshot(
+    let live = Profile::snapshot(
         active_name,
         &state.streams,
         current_default(state, StreamKind::Sink),
         current_default(state, StreamKind::Source),
         state.section_filter,
     );
-    state.profiles.insert_or_replace(snap);
+    if let Some(saved) = state.profiles.active_mut() {
+        saved.merge_live(live);
+    }
 }
 
 /// Write window + profiles to disk, surfacing IO errors in the status bar.
@@ -902,20 +903,35 @@ fn current_default(state: &App, kind: StreamKind) -> Option<&str> {
 /// Make stream `id` the system default for its direction. No-op if `id`
 /// isn't a non-default device of `kind` or no worker handle exists.
 fn make_default(state: &mut App, id: u32, kind: StreamKind, out: &mut Vec<Command>) {
-    let command: fn(String) -> Command = match kind {
-        StreamKind::Sink => |node_name| Command::SetDefaultSink { node_name },
-        StreamKind::Source => |node_name| Command::SetDefaultSource { node_name },
-        StreamKind::Application => return,
-    };
     let target = state
         .streams
         .get(&id)
         .filter(|s| s.kind == kind && !s.is_default)
         .and_then(|s| s.node_name.clone());
-    if let Some(node_name) = target {
-        out.push(command(node_name));
-        mark_dirty(state);
+    let Some(node_name) = target else {
+        return;
+    };
+    // The pick settles the saved default too. One that is not connected would
+    // otherwise be kept, and would take over again when it connects.
+    let profile = state.profiles.active_mut();
+    match kind {
+        StreamKind::Sink => {
+            state.pending.default_sink = None;
+            if let Some(profile) = profile {
+                profile.default_sink = Some(node_name.clone());
+            }
+            out.push(Command::SetDefaultSink { node_name });
+        }
+        StreamKind::Source => {
+            state.pending.default_source = None;
+            if let Some(profile) = profile {
+                profile.default_source = Some(node_name.clone());
+            }
+            out.push(Command::SetDefaultSource { node_name });
+        }
+        StreamKind::Application => return,
     }
+    mark_dirty(state);
 }
 
 /// Push `SetMute`, then re-assert `SetVolume` on unmute. Bluetooth AVRCP
@@ -2206,6 +2222,102 @@ mod tests {
         let saved = state.profiles.find("Work").unwrap();
         assert!((saved.sinks["alsa_output.usb"].volume - 1.0).abs() < 1e-6);
         assert!((saved.apps["bin:firefox"].volume - 1.0).abs() < 1e-6);
+    }
+
+    /// A headset in a drawer and an app that is not running are still part of
+    /// the profile, whatever else is moved while they are away.
+    #[test]
+    fn autosave_keeps_what_is_saved_for_anything_not_connected() {
+        let mut state = boot_state();
+        let mut speakers = sink_stream(100, "alsa_output.usb");
+        speakers.is_default = true;
+        state.streams.insert(100, speakers);
+        let mut saved = profile_with(
+            "Work",
+            &[
+                ("alsa_output.usb", 0.2, false),
+                ("bluez_output.headset", 0.5, true),
+            ],
+            &[(
+                "app:com.spotify.Client",
+                0.6,
+                false,
+                Some("alsa_output.usb"),
+            )],
+            Some("bluez_output.headset"),
+        );
+        saved.sources.insert(
+            "alsa_input.mic".into(),
+            DeviceSettings {
+                volume: 0.3,
+                muted: false,
+            },
+        );
+        saved.default_source = Some("alsa_input.mic".into());
+        state.profiles.insert_or_replace(saved.clone());
+        state.profiles.active = Some("Work".into());
+
+        update(&mut state, Message::VolumeChanged(100, 1.0));
+        update(&mut state, Message::AutoSaveTick);
+
+        let mut want = saved;
+        want.sinks.insert(
+            "alsa_output.usb".into(),
+            DeviceSettings {
+                volume: 1.0,
+                muted: false,
+            },
+        );
+        assert_eq!(state.profiles.find("Work"), Some(&want));
+    }
+
+    /// Picking another default while the saved one is away is a decision, and
+    /// the saved one coming back does not undo it.
+    #[test]
+    fn a_default_picked_by_hand_replaces_an_absent_one() {
+        let mut state = boot_state();
+        let mut speakers = sink_stream(100, "alsa_output.usb");
+        speakers.is_default = true;
+        state.streams.insert(100, speakers);
+        state
+            .streams
+            .insert(101, sink_stream(101, "alsa_output.hdmi"));
+        state.profiles.insert_or_replace(profile_with(
+            "Work",
+            &[],
+            &[],
+            Some("bluez_output.headset"),
+        ));
+        update(&mut state, Message::ApplyProfile("Work".into()));
+
+        update(&mut state, Message::MakeDefault(101));
+        for (id, is_default) in [(100, false), (101, true)] {
+            let mut echo = state.streams[&id].clone();
+            echo.is_default = is_default;
+            update(
+                &mut state,
+                Message::Worker(Box::new(WorkerEvent::StreamUpdated(echo))),
+            );
+        }
+        update(&mut state, Message::AutoSaveTick);
+        assert_eq!(
+            state.profiles.find("Work").unwrap().default_sink.as_deref(),
+            Some("alsa_output.hdmi")
+        );
+
+        let commands = commands_for(
+            &mut state,
+            Message::Worker(Box::new(WorkerEvent::StreamAdded(sink_stream(
+                200,
+                "bluez_output.headset",
+            )))),
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|c| matches!(c, Command::SetDefaultSink { .. })),
+            "{commands:?}"
+        );
     }
 
     #[test]

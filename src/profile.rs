@@ -109,6 +109,34 @@ impl Profile {
             section_filter,
         }
     }
+
+    /// Bring the profile up to date with `live`, a snapshot of what is
+    /// connected now. Whatever is not connected keeps its saved settings.
+    pub fn merge_live(&mut self, live: Profile) {
+        self.default_sink = merge_default(self.default_sink.take(), live.default_sink, &live.sinks);
+        self.default_source = merge_default(
+            self.default_source.take(),
+            live.default_source,
+            &live.sources,
+        );
+        self.sinks.extend(live.sinks);
+        self.sources.extend(live.sources);
+        self.apps.extend(live.apps);
+        self.section_filter = live.section_filter;
+    }
+}
+
+/// The default to save. While the saved one is not connected, the live one is
+/// only what the audio server fell back to, so the saved one stands.
+fn merge_default(
+    saved: Option<String>,
+    live: Option<String>,
+    connected: &BTreeMap<String, DeviceSettings>,
+) -> Option<String> {
+    match saved {
+        Some(name) if !connected.contains_key(&name) => Some(name),
+        saved => live.or(saved),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -143,6 +171,12 @@ impl Pending {
 impl ProfileStore {
     pub fn find(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// The active profile, for changing it in place.
+    pub fn active_mut(&mut self) -> Option<&mut Profile> {
+        let name = self.active.as_deref()?;
+        self.profiles.iter_mut().find(|p| p.name == name)
     }
 
     pub fn insert_or_replace(&mut self, profile: Profile) {
