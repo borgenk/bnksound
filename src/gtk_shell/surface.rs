@@ -187,8 +187,8 @@ pub fn attach_controllers(
     }
     {
         let on_input = Rc::clone(&on_input);
-        click.connect_released(move |g, _n, x, y| {
-            let Some(button) = mouse_button(g.current_button()) else {
+        let release = Rc::new(move |g: &gtk::GestureClick, button, x, y| {
+            let Some(button) = mouse_button(button) else {
                 return;
             };
             on_input(Input::Pointer(
@@ -200,6 +200,11 @@ pub fn attach_controllers(
                 event_ms(g),
             ));
         });
+        // A second button pressed while one is held makes the gesture forget
+        // the first, whose release then arrives as an unpaired one.
+        let unpaired = Rc::clone(&release);
+        click.connect_unpaired_release(move |g, x, y, button, _| unpaired(g, button, x, y));
+        click.connect_released(move |g, _n, x, y| release(g, g.current_button(), x, y));
     }
     widget.add_controller(click);
 
