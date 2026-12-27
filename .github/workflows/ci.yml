@@ -35,9 +35,14 @@ jobs:
             libfontconfig1-dev \
             libharfbuzz-dev \
             libxkbcommon-dev \
+            fontconfig \
+            fonts-dejavu-core \
             fonts-noto-color-emoji \
             clang \
             libclang-dev
+
+      - name: Check the fonts the tests draw with
+        run: sh .github/scripts/check-fonts.sh
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -95,8 +100,14 @@ jobs:
             libspa-0.2-dev \
             libfreetype6-dev \
             libxkbcommon-dev \
+            fontconfig \
+            fonts-dejavu-core \
+            fonts-noto-color-emoji \
             clang \
             libclang-dev
+
+      - name: Check the fonts the tests draw with
+        run: sh .github/scripts/check-fonts.sh
 
       - name: Install Rust toolchain
         run: rustup toolchain install

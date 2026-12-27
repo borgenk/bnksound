@@ -57,7 +57,7 @@ run-gtk:
 # Both feature sets, which is what CI gates on.
 test-matrix:
 	cargo test
-	cargo test --features gtk
+	cargo test --all-features
 
 # --- Development tooling (src/dev/) ------------------------------------------
 # All of it hangs off flags on the native binary, behind the dev feature, so

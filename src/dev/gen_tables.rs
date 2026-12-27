@@ -314,6 +314,16 @@ fn emit_tagged(out: &mut String, name: &str, ty: &str, ranges: &[(u32, u32, &'st
 mod tests {
     use super::*;
 
+    /// The committed tables are what a build uses, and nothing else notices when
+    /// ucd/ or the generator has moved on without them.
+    #[test]
+    fn the_committed_tables_are_what_the_generator_writes() {
+        let version = read_version(&ucd("GraphemeBreakProperty.txt")).expect("a version");
+        let generated = gen_grapheme(&version).expect("generate the tables");
+        let committed = read(GRAPHEME_TABLES).expect("read the committed tables");
+        assert!(generated == committed, "run make tables");
+    }
+
     #[test]
     fn parses_the_version_from_a_ucd_header() {
         assert_eq!(
