@@ -3,8 +3,7 @@
 //! FreeType turns a TrueType or OpenType outline into an anti-aliased coverage
 //! bitmap: hinting, scan conversion, and the per-size metrics layout needs.
 //! This is the thin FFI layer over it: a small extern block, one struct that
-//! owns the C-side handles plus the font bytes they read, a Drop impl, and
-//! methods that return owned data.
+//! owns the C-side handles, a Drop impl, and methods that return owned data.
 //!
 //! FreeType exposes glyph data as struct fields reached from the Face pointer
 //! (face->glyph->bitmap, face->size->metrics), not through accessors. The
@@ -17,7 +16,10 @@
 use core::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_ushort, c_void};
 use core::ptr::{self, NonNull};
 use std::cell::{Cell, RefCell};
+use std::ffi::CString;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 type FtError = c_int;
 /// FT_Library: opaque, only ever held as a handle and freed.
@@ -78,10 +80,9 @@ const FT_PIXEL_MODE_BGRA: u8 = 7;
 unsafe extern "C" {
     fn FT_Init_FreeType(alibrary: *mut FtLibrary) -> FtError;
     fn FT_Done_FreeType(library: FtLibrary) -> FtError;
-    fn FT_New_Memory_Face(
+    fn FT_New_Face(
         library: FtLibrary,
-        file_base: *const u8,
-        file_size: c_long,
+        filepathname: *const c_char,
         face_index: c_long,
         aface: *mut FtFace,
     ) -> FtError;
@@ -309,12 +310,11 @@ struct OpticalAxis {
     coords: RefCell<Vec<FtFixed>>,
 }
 
-/// Owns the FreeType library, the face, and the font bytes the face borrows.
+/// Owns a FreeType library and the one face opened from it.
 ///
-/// FT_New_Memory_Face does not copy its input; it keeps a pointer into the
-/// bytes for the face's life. The owned Vec backs them: its heap allocation is
-/// stable however the Face value is moved, and it is freed only after
-/// FT_Done_Face runs in Drop (fields drop after the Drop body).
+/// FreeType maps the font file for the face's life, so faces of the same file
+/// share its pages. Replacing the file leaves the mapping on the old one, but
+/// truncating it in place takes the pages away and a later read faults.
 pub struct Face {
     library: NonNull<c_void>,
     face: NonNull<FtFaceRec>,
@@ -324,21 +324,16 @@ pub struct Face {
     hinting: Cell<Hinting>,
     /// The optical size axis, when the file is a variable font that has one.
     optical: Option<OpticalAxis>,
-    // Read by FreeType for the face's life; must outlive `face`. Kept last so it
-    // drops after the Drop impl frees the FreeType handles.
-    _data: Vec<u8>,
 }
 
 impl Face {
-    /// Build a face from owned font bytes.
+    /// Open one face of the font file at `path`.
     ///
     /// `index` selects which face in the file to open. Its low bits are the
     /// face number and its high bits may name an instance of a variable font,
     /// which is how a bold instance is reached in a file that holds several.
-    pub fn from_bytes(data: Vec<u8>, index: i32) -> io::Result<Self> {
-        if data.is_empty() {
-            return Err(io::Error::other("empty font file"));
-        }
+    pub fn open(path: &Path, index: i32) -> io::Result<Self> {
+        let file = CString::new(path.as_os_str().as_bytes())?;
         let mut library: FtLibrary = ptr::null_mut();
         // SAFETY: alibrary points at a live local; FT writes the handle through
         // it and returns nonzero on failure.
@@ -348,13 +343,12 @@ impl Face {
             .ok_or_else(|| io::Error::other("FT_Init_FreeType failed"))?;
 
         let mut face: FtFace = ptr::null_mut();
-        // SAFETY: library is valid; data outlives the face (freed in Drop after
-        // FT_Done_Face) and describes the font bytes; aface is a live local.
+        // SAFETY: library is valid; file is a nul-terminated path FreeType
+        // reads during the call; aface is a live local.
         let err = unsafe {
-            FT_New_Memory_Face(
+            FT_New_Face(
                 library.as_ptr(),
-                data.as_ptr(),
-                data.len() as c_long,
+                file.as_ptr(),
                 c_long::from(index),
                 &mut face,
             )
@@ -362,7 +356,10 @@ impl Face {
         let Some(face) = NonNull::new(face).filter(|_| err == 0) else {
             // SAFETY: library came from FT_Init_FreeType and is freed once here.
             unsafe { FT_Done_FreeType(library.as_ptr()) };
-            return Err(io::Error::other("FT_New_Memory_Face failed"));
+            return Err(io::Error::other(format!(
+                "FreeType cannot open {}",
+                path.display()
+            )));
         };
 
         Ok(Face {
@@ -370,7 +367,6 @@ impl Face {
             face,
             hinting: Cell::new(Hinting::default()),
             optical: optical_axis(library.as_ptr(), face.as_ptr()),
-            _data: data,
         })
     }
 
@@ -468,12 +464,6 @@ impl Face {
             advance,
             coverage: copy_coverage(&slot.bitmap),
         }
-    }
-
-    /// Open the face at `path`, reading the file into memory the face borrows
-    /// for its life.
-    pub fn from_path(path: &std::path::Path) -> io::Result<Self> {
-        Self::from_bytes(std::fs::read(path)?, 0)
     }
 
     /// The raw FT_Face handle, for binding a shaper to this face. Deliberately
@@ -576,9 +566,8 @@ impl Face {
 
 impl Drop for Face {
     fn drop(&mut self) {
-        // The face must be freed before the library it came from; the font bytes
-        // (the _data field) drop after this body, so FreeType stops reading them
-        // first. SAFETY: each handle came from its matching new call and is freed
+        // The face must be freed before the library it came from.
+        // SAFETY: each handle came from its matching new call and is freed
         // exactly once.
         unsafe {
             FT_Done_Face(self.face.as_ptr());
@@ -668,4 +657,67 @@ fn copy_coverage(bitmap: &FtBitmap) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test-font.ttf");
+
+    /// A folder of its own for one test, removed when the test ends.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("bnksound-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create the test folder");
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Linux file names are bytes. A font under a Latin-1 folder name is one
+    /// fontconfig lists and every toolkit opens.
+    #[test]
+    fn a_path_that_is_not_utf8_opens() {
+        let dir = TempDir::new("latin1-path");
+        let path = dir.0.join(OsStr::from_bytes(b"caf\xe9.ttf"));
+        std::fs::copy(FIXTURE, &path).expect("copy the fixture");
+        let face = Face::open(&path, 0).expect("the path opens as it is");
+        assert!(face.has_glyph('A'));
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_font_is_an_error() {
+        let dir = TempDir::new("not-a-font");
+        let empty = dir.0.join("empty.ttf");
+        std::fs::write(&empty, b"").expect("write an empty file");
+        let text = dir.0.join("text.ttf");
+        std::fs::write(&text, b"not a font").expect("write a text file");
+        for path in [empty, text, dir.0.join("missing.ttf")] {
+            assert!(Face::open(&path, 0).is_err(), "{}", path.display());
+        }
+    }
+
+    /// A package upgrade renames a new file over the old one while the app
+    /// runs. The face keeps drawing from the file it opened.
+    #[test]
+    fn a_face_outlives_its_file_being_replaced() {
+        let dir = TempDir::new("replaced-font");
+        let path = dir.0.join("font.ttf");
+        std::fs::copy(FIXTURE, &path).expect("copy the fixture");
+        let face = Face::open(&path, 0).expect("open the copy");
+        let next = dir.0.join("next.ttf");
+        std::fs::write(&next, b"not a font").expect("write the replacement");
+        std::fs::rename(&next, &path).expect("replace the font");
+        face.set_pixel_size(16).expect("a size");
+        assert!(face.rasterize('A').coverage.iter().any(|&c| c != 0));
+    }
 }

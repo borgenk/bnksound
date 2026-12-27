@@ -11,7 +11,8 @@
 //! variable font's instance rather than a whole file, which is why callers
 //! carry it through to FreeType instead of assuming zero.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use core::ffi::{c_char, c_int, c_uchar, c_void};
@@ -201,7 +202,7 @@ fn face_from_pattern(pattern: *mut c_void) -> Option<ResolvedFace> {
     }
     // SAFETY: fontconfig guarantees a nul-terminated string here.
     let path = unsafe { CStr::from_ptr(file.cast::<c_char>()) };
-    let path = PathBuf::from(String::from_utf8_lossy(path.to_bytes()).into_owned());
+    let path = PathBuf::from(OsStr::from_bytes(path.to_bytes()));
 
     // A missing index means the first face, which is the common case. It is
     // load-bearing for a TrueType collection, where several faces share one
@@ -368,6 +369,20 @@ mod tests {
         if let Some(face) = resolve("sans-serif", WEIGHT_BOLD) {
             assert!(face.path.exists());
         }
+    }
+
+    /// The path is handed on byte for byte, since a file name need not be
+    /// UTF-8 and one changed byte names a file that is not there.
+    #[test]
+    fn a_path_that_is_not_utf8_is_kept_byte_for_byte() {
+        let file = c"/fonts/caf\xe9/a.ttf";
+        // SAFETY: an empty pattern, null only when out of memory.
+        let pattern = Pattern(unsafe { FcPatternCreate() });
+        assert!(!pattern.0.is_null());
+        // SAFETY: pattern is live and fontconfig copies both strings.
+        unsafe { FcPatternAddString(pattern.0, c"file".as_ptr(), file.as_ptr().cast()) };
+        let face = face_from_pattern(pattern.0).expect("a pattern with a file");
+        assert_eq!(face.path.as_os_str().as_bytes(), file.to_bytes());
     }
 
     #[test]

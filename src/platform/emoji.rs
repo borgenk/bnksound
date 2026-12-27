@@ -83,9 +83,7 @@ type ClusterCache = RefCell<HashMap<u32, HashMap<Box<str>, Option<Rc<ColorGlyph>
 /// falls back to per-character rendering.
 pub struct EmojiFont {
     /// Declared before `face` deliberately: fields drop in declaration order,
-    /// and the shaper's HarfBuzz font holds a reference to the FreeType face
-    /// that it releases with `FT_Done_Face` on destroy. The face's own `Drop`
-    /// tears down its whole FreeType library, so HarfBuzz must let go first.
+    /// and the shaper has to go first (see [`Shaper::from_ft_face`]).
     shaper: Shaper,
     face: Face,
     /// The strike's nominal pixel size; glyph bitmaps and shaped positions are
@@ -105,10 +103,10 @@ impl EmojiFont {
         let path = EMOJI_FONTS
             .iter()
             .find(|p| std::path::Path::new(p).exists())?;
-        let face = Face::from_path(std::path::Path::new(path)).ok()?;
+        let face = Face::open(std::path::Path::new(path), 0).ok()?;
         let strike = face.select_first_strike()?;
-        // SAFETY: the face handle is valid and has a size selected; the shaper
-        // takes its own FreeType reference, so drop order does not matter.
+        // SAFETY: the face handle is valid and has a size selected. Both move
+        // into the struct below, whose field order drops the shaper first.
         let shaper = unsafe { Shaper::from_ft_face(face.ft_face_ptr()) }?;
         Some(Self {
             shaper,

@@ -79,9 +79,7 @@ unsafe extern "C" {
 }
 
 /// A HarfBuzz font handle over a FreeType face, used to shape one cluster at a
-/// time. Dropping it releases only HarfBuzz's own reference; the FreeType face
-/// is independently referenced (`_referenced`), so drop order with the owning
-/// face does not matter.
+/// time. It must be dropped before the face it was made from.
 pub struct Shaper {
     font: NonNull<c_void>,
 }
@@ -90,8 +88,12 @@ impl Shaper {
     /// Bind a shaper to a FreeType face handle.
     ///
     /// # Safety
-    /// `ft_face` must be a valid `FT_Face` with a size selected. HarfBuzz takes
-    /// its own reference, so the face may be freed before or after the shaper.
+    /// `ft_face` must be a valid `FT_Face` with a size selected, and it must
+    /// outlive the shaper. HarfBuzz holds a reference to the face and releases
+    /// it on destroy, but a [`Face`] takes its whole FreeType library down with
+    /// it, referenced or not.
+    ///
+    /// [`Face`]: crate::platform::freetype::Face
     pub unsafe fn from_ft_face(ft_face: *mut c_void) -> Option<Self> {
         // SAFETY: the caller guarantees a valid FT_Face; HarfBuzz takes its
         // own reference to it.
@@ -169,7 +171,7 @@ mod tests {
         let path = ["/usr/share/fonts/noto/NotoColorEmoji.ttf"]
             .into_iter()
             .find(|p| std::path::Path::new(p).exists())?;
-        let face = Face::from_path(std::path::Path::new(path)).ok()?;
+        let face = Face::open(std::path::Path::new(path), 0).ok()?;
         face.select_first_strike()?;
         Some(face)
     }

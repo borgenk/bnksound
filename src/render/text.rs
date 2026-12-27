@@ -154,7 +154,7 @@ impl Font {
         font.bold_face = fontconfig::resolve(&family, fontconfig::WEIGHT_BOLD)
             .filter(|bold| bold.path == regular.path && bold.index != regular.index)
             .and_then(|bold| {
-                let face = load_face(&bold.path, bold.index).ok()?;
+                let face = Face::open(&bold.path, bold.index).ok()?;
                 face.set_hinting(regular.hinting);
                 Some(face)
             });
@@ -186,7 +186,7 @@ impl Font {
     /// Load one face of a font file.
     fn from_face(path: &Path, index: i32, dpi: f32) -> io::Result<Self> {
         Ok(Font {
-            face: load_face(path, index)?,
+            face: Face::open(path, index)?,
             bold_face: None,
             cache: RefCell::new(HashMap::new()),
             dpi,
@@ -255,7 +255,7 @@ impl Font {
                 if let Some(face) = self.opened.borrow().get(&key) {
                     return Some(face.clone());
                 }
-                let face = Rc::new(load_face(&resolved.path, resolved.index).ok()?);
+                let face = Rc::new(Face::open(&resolved.path, resolved.index).ok()?);
                 self.opened.borrow_mut().insert(key, face.clone());
                 Some(face)
             });
@@ -453,11 +453,6 @@ impl Font {
     fn advance(&self, ch: char, size: RasterSize, bold: bool) -> f32 {
         self.with_glyph(ch, size, bold, |g| g.advance)
     }
-}
-
-/// Open one face of a font file, reading its bytes.
-fn load_face(path: &Path, index: i32) -> io::Result<Face> {
-    Face::from_bytes(std::fs::read(path)?, index)
 }
 
 /// Rasterize one glyph at a size into an owned cache entry.
