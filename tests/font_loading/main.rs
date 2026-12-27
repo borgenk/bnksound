@@ -10,14 +10,19 @@ use std::ffi::OsStr;
 use std::fs;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::files::{FIXTURE_FAMILY, Outlines, install_fixture, write_bitmap_font};
+use crate::files::{
+    FIXTURE, FIXTURE_FAMILY, Outlines, SPACE_GLYPH, install_fixture, write_bitmap_font,
+};
 use bnksound::render::buffer::{Color, PixelBuffer};
 use bnksound::render::text::{Font, TextStyle};
 
 const ASCII: Range<u32> = 32..127;
+
+/// A character the fixture font does not have.
+const MISSING: char = '\u{E123}';
 
 /// A desktop of its own: a font folder, a fontconfig setup that lists nothing
 /// else, and the GTK settings naming the interface font.
@@ -53,6 +58,13 @@ impl Desktop {
             ),
         )
         .expect("write fonts.conf");
+    }
+
+    fn set_hinting(&self, style: &str) {
+        self.set_rules(&format!(
+            "<match target=\"pattern\"><edit name=\"hintstyle\" mode=\"assign\">\
+             <const>{style}</const></edit></match>"
+        ));
     }
 
     fn fonts(&self) -> PathBuf {
@@ -117,6 +129,77 @@ fn a_font_under_a_folder_name_that_is_not_utf8_draws() {
     fs::create_dir(&dir).expect("create the folder");
     install_fixture(&dir);
     assert!(desktop.draws_text());
+}
+
+/// A bitmap font can be the only one listing a character, and it has nothing to
+/// draw it with. The missing-glyph box shows the gap where a blank would hide
+/// it.
+#[test]
+fn a_character_only_a_bitmap_font_has_shows_as_missing() {
+    let desktop = Desktop::new("bitmap-fallback", FIXTURE_FAMILY);
+    install_fixture(&desktop.fonts());
+    let only = MISSING as u32..MISSING as u32 + 1;
+    write_bitmap_font(&desktop.fonts().join("tinybit.bdf"), "Tinybit", only);
+    assert!(desktop.passes("child_draws_the_missing_character"));
+}
+
+#[test]
+#[ignore = "runs in the child process the other tests start"]
+fn child_draws_the_missing_character() {
+    let font = Font::load().expect("a font loads");
+    let buf = drawn(&font, &MISSING.to_string());
+    let background = buf.pixels()[0];
+    assert!(buf.pixels().iter().any(|&p| p != background));
+}
+
+/// Draw `text` in a buffer of its own, at the size every case here uses.
+fn drawn(font: &Font, text: &str) -> PixelBuffer {
+    let mut buf = PixelBuffer::new(64, 32);
+    let style = TextStyle::new(13.0, Color::rgb(255, 255, 255));
+    font.draw_text(&mut buf.painter(), 2, 2, text, style, 60);
+    buf
+}
+
+/// A desktop that asks for slight hinting and whose interface font has no
+/// letters, so the fixture draws them as the fallback.
+fn desktop_with_fixture_as_fallback(name: &str) -> Desktop {
+    let desktop = Desktop::new(name, "interface");
+    Outlines::from_fixture()
+        .covering_only(MISSING, SPACE_GLYPH)
+        .write(&desktop.fonts().join("interface.ttf"));
+    install_fixture(&desktop.fonts());
+    desktop.set_hinting("hintslight");
+    desktop
+}
+
+/// A font that lists characters without being able to draw them does not hide
+/// one further down the ranking that can.
+#[test]
+fn a_bitmap_font_does_not_hide_an_outline_font_ranked_below_it() {
+    let desktop = desktop_with_fixture_as_fallback("hidden-fallback");
+    // Named like the interface font, so it ranks above the fixture, and with
+    // every character the fixture has.
+    write_bitmap_font(&desktop.fonts().join("bitmap.bdf"), "interface", ASCII);
+    assert!(desktop.passes("child_draws_an_e_as_the_slightly_fitted_fixture"));
+}
+
+/// Text from a fallback font sits beside text from the interface font, so both
+/// are fitted to the pixels the way the desktop asks.
+#[test]
+fn a_fallback_font_is_hinted_the_way_the_desktop_asks() {
+    let desktop = desktop_with_fixture_as_fallback("fallback-hinting");
+    assert!(desktop.passes("child_draws_an_e_as_the_slightly_fitted_fixture"));
+    desktop.set_hinting("hintnone");
+    assert!(!desktop.passes("child_draws_an_e_as_the_slightly_fitted_fixture"));
+}
+
+/// A font loaded from a file is fitted slightly, whatever the desktop asks.
+#[test]
+#[ignore = "runs in the child process the other tests start"]
+fn child_draws_an_e_as_the_slightly_fitted_fixture() {
+    let font = Font::load().expect("a font loads");
+    let fitted = Font::from_path(Path::new(FIXTURE)).expect("the fixture loads");
+    assert!(drawn(&font, "e").pixels() == drawn(&fitted, "e").pixels());
 }
 
 /// A narrow cut can list the family it belongs to before its own name. Bold text

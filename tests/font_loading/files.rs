@@ -11,6 +11,9 @@ pub const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t
 /// called.
 pub const FIXTURE_FAMILY: &str = "test-font";
 
+/// The fixture's glyph for the space, which has no outline.
+pub const SPACE_GLYPH: u32 = 1;
+
 pub fn install_fixture(dir: &Path) {
     fs::copy(FIXTURE, dir.join("test-font.ttf")).expect("install the fixture");
 }
@@ -42,6 +45,16 @@ impl Outlines {
             version: file[..4].to_vec(),
             tables,
         }
+    }
+
+    /// Cover `ch` and nothing else, with one of the fixture's glyphs.
+    pub fn covering_only(mut self, ch: char, glyph: u32) -> Self {
+        let code = ch as u32;
+        // One format 12 subtable for full Unicode, holding one group.
+        let mut cmap = be32(&[1, 0x0003_000A, 12]);
+        cmap.extend(be32(&[0x000C_0000, 28, 0, 1, code, code, glyph]));
+        self.tables.insert(*b"cmap", cmap);
+        self
     }
 
     /// Be listed under `parent` and then under `family`, the way a narrow or a

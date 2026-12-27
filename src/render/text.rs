@@ -116,6 +116,8 @@ pub struct Font {
     /// no ASCII label ever reads. The inner `None` records that the machine has
     /// none, so the open is attempted once.
     emoji: OnceCell<Option<EmojiFont>>,
+    /// The family text is drawn in, which its fallbacks are ranked to go with.
+    family: String,
     /// The system's ranked fonts, built on the first character the configured
     /// font cannot draw. A session of plain Latin never builds it.
     discovery: OnceCell<Option<Fontconfig>>,
@@ -152,7 +154,7 @@ impl Font {
                 }
             })
             .or_else(|| {
-                Fontconfig::new()?
+                Fontconfig::new(&[desktop_font::FALLBACK_FAMILY])?
                     .faces()
                     .find_map(|found| open_text_face(&found).ok().map(|face| (found, face, None)))
             })
@@ -160,6 +162,7 @@ impl Font {
                 io::Error::new(io::ErrorKind::NotFound, "no installed font can draw text")
             })?;
         let mut font = Self::from_face(face, dpi);
+        font.family.clone_from(&regular.family);
 
         // Bold is asked for by the name that gave the regular face. A narrow cut
         // can list its parent family first, and that name has a wider bold.
@@ -207,6 +210,7 @@ impl Font {
             cache: RefCell::new(HashMap::new()),
             dpi,
             emoji: OnceCell::new(),
+            family: desktop_font::FALLBACK_FAMILY.to_string(),
             discovery: OnceCell::new(),
             fallbacks: RefCell::new(HashMap::new()),
             opened: RefCell::new(HashMap::new()),
@@ -263,20 +267,26 @@ impl Font {
         }
         let found = self
             .discovery
-            .get_or_init(Fontconfig::new)
+            .get_or_init(|| Fontconfig::new(&[&self.family, desktop_font::FALLBACK_FAMILY]))
             .as_ref()
-            .and_then(|fc| fc.font_for_char(ch))
-            .and_then(|resolved| {
-                let key = (resolved.path.clone(), resolved.index);
-                if let Some(face) = self.opened.borrow().get(&key) {
-                    return Some(face.clone());
-                }
-                let face = Rc::new(Face::open(&resolved.path, resolved.index).ok()?);
-                self.opened.borrow_mut().insert(key, face.clone());
-                Some(face)
+            .and_then(|fc| {
+                fc.faces_for_char(ch)
+                    .find_map(|found| self.open_once(&found))
             });
         self.fallbacks.borrow_mut().insert(ch, found.clone());
         found
+    }
+
+    /// The face of a font fontconfig picked for fallback. One that serves many
+    /// characters is opened for the first of them.
+    fn open_once(&self, found: &ResolvedFace) -> Option<Rc<Face>> {
+        let key = (found.path.clone(), found.index);
+        if let Some(face) = self.opened.borrow().get(&key) {
+            return Some(face.clone());
+        }
+        let face = Rc::new(open_text_face(found).ok()?);
+        self.opened.borrow_mut().insert(key, face.clone());
+        Some(face)
     }
 
     /// Rasterize `ch` from whichever face can draw it: the style's own when it

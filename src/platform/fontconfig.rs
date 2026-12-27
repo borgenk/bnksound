@@ -16,6 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use core::ffi::{c_char, c_int, c_uchar, c_void};
+use core::ptr::NonNull;
 
 use crate::platform::freetype::Hinting;
 
@@ -51,12 +52,16 @@ unsafe extern "C" {
     fn FcConfigSubstitute(config: *mut c_void, pattern: *mut c_void, kind: c_int) -> c_int;
     fn FcDefaultSubstitute(pattern: *mut c_void);
     fn FcFontMatch(config: *mut c_void, pattern: *mut c_void, result: *mut c_int) -> *mut c_void;
-    fn FcPatternAddBool(pattern: *mut c_void, object: *const c_char, value: c_int) -> c_int;
+    fn FcFontRenderPrepare(
+        config: *mut c_void,
+        pattern: *mut c_void,
+        font: *mut c_void,
+    ) -> *mut c_void;
     fn FcFontSort(
         config: *mut c_void,
         pattern: *mut c_void,
         trim: c_int,
-        csp: *mut c_void,
+        csp: *mut *mut c_void,
         result: *mut c_int,
     ) -> *mut FcFontSet;
     fn FcFontSetDestroy(set: *mut FcFontSet);
@@ -67,6 +72,7 @@ unsafe extern "C" {
         charset: *mut *mut c_void,
     ) -> c_int;
     fn FcCharSetHasChar(charset: *mut c_void, ch: u32) -> c_int;
+    fn FcCharSetDestroy(charset: *mut c_void);
     fn FcPatternGetBool(
         pattern: *mut c_void,
         object: *const c_char,
@@ -113,6 +119,8 @@ struct FcFontSet {
 
 /// FcTrue.
 const FC_TRUE: c_int = 1;
+/// FcFalse.
+const FC_FALSE: c_int = 0;
 
 /// A face fontconfig picked: the file holding it, and which face inside.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,8 +145,8 @@ struct Pattern(*mut c_void);
 
 impl Drop for Pattern {
     fn drop(&mut self) {
-        // SAFETY: the pointer came from FcPatternCreate or FcFontMatch, is
-        // non-null by construction, and is destroyed once here.
+        // SAFETY: fontconfig made the pointer for us, and it is destroyed
+        // once here. Destroying null does nothing.
         unsafe { FcPatternDestroy(self.0) };
     }
 }
@@ -238,26 +246,34 @@ fn face_from_pattern(pattern: *mut c_void) -> Option<ResolvedFace> {
 /// one-character charset. That re-runs the whole configuration every time:
 /// substitutions, defaults, and a scored sort of every font installed. Sorting
 /// once instead and answering from the charsets fontconfig already holds in
-/// memory turns each later question into a bitset test with no library call and
-/// no allocation, which is cheap enough to ask per character.
+/// memory turns each later question into a walk over bitset tests.
 ///
-/// `trim` drops any font adding no coverage the ones above it already have, so
-/// the ranking stays short.
+/// Only fonts with outlines are offered. The rest are skipped here because a
+/// query cannot exclude them: its properties decide the order, not who is in
+/// the list. For the same reason the list is not trimmed. Trimming drops a font
+/// whose characters the ones above it have, counting the ones skipped here.
 pub struct Fontconfig {
-    /// The ranked fonts. Owned: the charsets read in [`Self::font_for_char`]
+    /// What was asked for. fontconfig needs it again to finish a font picked
+    /// from the ranking, which is where the desktop's hinting comes in.
+    query: Pattern,
+    /// The ranked fonts. Owned: the charsets read in [`Self::faces_for_char`]
     /// point into these patterns, so the set outlives every query against it.
-    set: *mut FcFontSet,
+    set: NonNull<FcFontSet>,
+    /// Every character some font in the ranking has, so that one nothing can
+    /// draw is a single lookup.
+    coverage: *mut c_void,
 }
 
 impl Fontconfig {
-    /// Load and rank the system's fonts, or `None` when fontconfig will not
-    /// start or offers nothing. Never fatal: the caller keeps drawing from the
-    /// font it already has.
+    /// Load the system's fonts and rank them by how well they go with
+    /// `families`, most wanted first. `None` when fontconfig will not start or
+    /// offers nothing. Never fatal: the caller keeps drawing from the font it
+    /// already has.
     ///
     /// This is the expensive call, so it is made lazily, on the first character
     /// the configured font cannot draw. A session of plain Latin text never
     /// makes it at all.
-    pub fn new() -> Option<Self> {
+    pub fn new(families: &[&str]) -> Option<Self> {
         // SAFETY: takes no arguments and is idempotent; false means the
         // configuration could not be loaded.
         if unsafe { FcInit() } != FC_TRUE {
@@ -269,99 +285,123 @@ impl Fontconfig {
         if query.0.is_null() {
             return None;
         }
-        // SAFETY: query is live; the object name is a nul-terminated literal.
-        // Bitmap-only faces cannot be opened at an arbitrary pixel size, so
-        // asking for scalable fonts keeps them out of the ranking entirely.
+        for family in families {
+            let family = CString::new(*family).ok()?;
+            // SAFETY: query is live; fontconfig copies the string.
+            unsafe { FcPatternAddString(query.0, c"family".as_ptr(), family.as_ptr().cast()) };
+        }
+        // SAFETY: query is live and a null config means the current one.
         unsafe {
-            if FcPatternAddBool(query.0, c"scalable".as_ptr(), FC_TRUE) != FC_TRUE {
-                return None;
-            }
             FcConfigSubstitute(std::ptr::null_mut(), query.0, MATCH_PATTERN);
             FcDefaultSubstitute(query.0);
         }
 
+        let mut coverage: *mut c_void = std::ptr::null_mut();
         let mut result: c_int = 0;
-        // SAFETY: query is live; a null config means the current one; trim
-        // drops fonts adding no new coverage; a null charset pointer declines
-        // the accumulated set. The returned set is owned and freed in Drop.
+        // SAFETY: query is live; a null config means the current one; coverage
+        // and result are live locals. The set and the coverage are owned by us
+        // from here, and freed in Drop.
         let set = unsafe {
             FcFontSort(
                 std::ptr::null_mut(),
                 query.0,
-                FC_TRUE,
-                std::ptr::null_mut(),
+                FC_FALSE,
+                &mut coverage,
                 &mut result,
             )
         };
-        if set.is_null() || result != RESULT_MATCH {
-            return None;
-        }
-        // SAFETY: set is non-null and was just returned by FcFontSort.
-        if unsafe { (*set).nfont } <= 0 {
-            // SAFETY: a live owned set, destroyed exactly once here.
-            unsafe { FcFontSetDestroy(set) };
-            return None;
-        }
-        Some(Fontconfig { set })
+        let ranked = Fontconfig {
+            query,
+            set: NonNull::new(set)?,
+            coverage,
+        };
+        // SAFETY: set is live.
+        (unsafe { ranked.set.as_ref() }.nfont > 0).then_some(ranked)
     }
 
-    /// Every font in the ranking that has a file, best first.
+    /// Every font in the ranking that text can be drawn from, best first.
     pub fn faces(&self) -> impl Iterator<Item = ResolvedFace> {
-        // SAFETY: set is live and owned; fonts points at nfont patterns.
-        let (count, fonts) = unsafe { ((*self.set).nfont, (*self.set).fonts) };
-        (0..count).filter_map(move |i| {
-            // SAFETY: i is in 0..nfont, and the borrow of self keeps the set
-            // alive while the iterator is.
-            let font = unsafe { *fonts.add(i as usize) };
-            if font.is_null() {
-                return None;
-            }
-            face_from_pattern(font)
-        })
+        self.patterns().filter_map(|font| self.finish(font))
     }
 
-    /// The font the system would use to draw `ch`: the first in the ranking
-    /// whose character map contains it, or `None` when nothing installed does.
-    pub fn font_for_char(&self, ch: char) -> Option<ResolvedFace> {
-        // SAFETY: set is live and owned with nfont > 0, checked at construction;
-        // fonts points at nfont valid pattern pointers.
-        let (count, fonts) = unsafe { ((*self.set).nfont, (*self.set).fonts) };
-        for i in 0..count {
-            // SAFETY: i is in 0..nfont, so this is one of the set's live
-            // patterns, borrowed and never freed here.
-            let font = unsafe { *fonts.add(i as usize) };
-            if font.is_null() {
-                continue;
-            }
-            let mut charset: *mut c_void = std::ptr::null_mut();
-            // SAFETY: font is live; the object name is a nul-terminated
-            // literal; fontconfig writes a borrowed pointer valid as long as
-            // the pattern, and so the set.
-            let found = unsafe { FcPatternGetCharSet(font, c"charset".as_ptr(), 0, &mut charset) };
-            if found != RESULT_MATCH || charset.is_null() {
-                continue;
-            }
-            // SAFETY: charset is a live set borrowed from the pattern above.
-            if unsafe { FcCharSetHasChar(charset, ch as u32) } != FC_TRUE {
-                continue;
-            }
-            // A font claiming the character but carrying no file cannot be
-            // opened, so keep walking rather than give up on the character.
-            if let Some(face) = face_from_pattern(font) {
-                return Some(face);
-            }
+    /// The fonts that can draw `ch`, best first. The system would use the first
+    /// one; the rest stand behind it in case it does not open.
+    pub fn faces_for_char(&self, ch: char) -> impl Iterator<Item = ResolvedFace> {
+        // SAFETY: coverage is live and owned.
+        let covered = unsafe { charset_has(self.coverage, ch) };
+        covered
+            .then(|| self.patterns())
+            .into_iter()
+            .flatten()
+            .filter(move |&font| {
+                let mut charset: *mut c_void = std::ptr::null_mut();
+                // SAFETY: font is live; fontconfig writes a borrowed pointer
+                // valid as long as the pattern, and so the set.
+                let found =
+                    unsafe { FcPatternGetCharSet(font, c"charset".as_ptr(), 0, &mut charset) };
+                // SAFETY: as above.
+                found == RESULT_MATCH && unsafe { charset_has(charset, ch) }
+            })
+            .filter_map(|font| self.finish(font))
+    }
+
+    /// The ranked patterns that have outlines. Borrowed from the set, and never
+    /// freed by a caller.
+    fn patterns(&self) -> impl Iterator<Item = *mut c_void> {
+        // SAFETY: set is live and owned; fonts points at nfont patterns.
+        let (count, fonts) = unsafe {
+            let set = self.set.as_ref();
+            (set.nfont, set.fonts)
+        };
+        (0..count)
+            // SAFETY: i is in 0..nfont, and callers hold self while iterating.
+            .map(move |i| unsafe { *fonts.add(i as usize) })
+            .filter(|&font| !font.is_null() && has_outlines(font))
+    }
+
+    /// Complete a ranked font the way `FcFontMatch` completes its answer. A
+    /// pattern in the ranking describes the file alone; the user's settings for
+    /// drawing it are only merged in here.
+    fn finish(&self, font: *mut c_void) -> Option<ResolvedFace> {
+        // SAFETY: both patterns are live; the result is a new pattern we own.
+        let finished =
+            Pattern(unsafe { FcFontRenderPrepare(std::ptr::null_mut(), self.query.0, font) });
+        if finished.0.is_null() {
+            return None;
         }
-        None
+        face_from_pattern(finished.0)
     }
 }
 
 impl Drop for Fontconfig {
     fn drop(&mut self) {
-        // SAFETY: the set came from FcFontSort and is destroyed exactly once.
-        // Every charset borrowed from it is gone: they are only read inside
-        // font_for_char, which never lets one escape.
-        unsafe { FcFontSetDestroy(self.set) };
+        // SAFETY: both came from FcFontSort and are destroyed exactly once.
+        // Every charset borrowed from the set is gone: they are only read
+        // inside faces_for_char, which never lets one escape.
+        unsafe {
+            FcFontSetDestroy(self.set.as_ptr());
+            if !self.coverage.is_null() {
+                FcCharSetDestroy(self.coverage);
+            }
+        }
     }
+}
+
+/// Whether a charset has a character. A null one has none.
+///
+/// # Safety
+/// `charset` must be null or a live charset.
+unsafe fn charset_has(charset: *mut c_void, ch: char) -> bool {
+    // SAFETY: the caller guarantees a non-null charset is live.
+    !charset.is_null() && unsafe { FcCharSetHasChar(charset, ch as u32) } == FC_TRUE
+}
+
+/// Whether a font pattern describes a face with outlines.
+fn has_outlines(pattern: *mut c_void) -> bool {
+    let mut outline: c_int = FC_FALSE;
+    // SAFETY: pattern is live; outline is a live local.
+    let found = unsafe { FcPatternGetBool(pattern, c"outline".as_ptr(), 0, &mut outline) };
+    found == RESULT_MATCH && outline == FC_TRUE
 }
 
 #[cfg(test)]
@@ -398,6 +438,30 @@ mod tests {
         if let Some(face) = resolve("sans-serif", WEIGHT_BOLD) {
             assert!(face.path.exists());
         }
+    }
+
+    /// A ranking starts with the font a plain match gives, set up the same way.
+    /// The interface and its fallbacks then agree on hinting, and a character
+    /// missing from one family comes from a font that goes with it.
+    #[test]
+    fn a_ranking_starts_with_the_font_its_family_matches() {
+        for family in ["sans-serif", "serif", "monospace"] {
+            let Some(matched) = resolve(family, WEIGHT_REGULAR) else {
+                return; // no fonts at all
+            };
+            let ranked = Fontconfig::new(&[family]).expect("fonts are installed");
+            assert_eq!(ranked.faces().next(), Some(matched), "{family}");
+        }
+    }
+
+    #[test]
+    fn a_character_is_offered_only_by_fonts_that_have_it() {
+        let Some(ranked) = Fontconfig::new(&["sans-serif"]) else {
+            return; // no fonts at all
+        };
+        assert!(ranked.faces_for_char('A').next().is_some());
+        // A noncharacter, which no font maps.
+        assert_eq!(ranked.faces_for_char('\u{10FFFF}').next(), None);
     }
 
     /// The path is handed on byte for byte, since a file name need not be
