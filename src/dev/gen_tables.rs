@@ -4,7 +4,7 @@
 //! ```text
 //!   ucd/GraphemeBreakProperty.txt   ─┐
 //!   ucd/emoji-data.txt              ─┼─▶ src/platform/grapheme_tables.rs
-//!   ucd/DerivedCoreProperties.txt   ─┘   (GCB, EXTENDED_PICTOGRAPHIC, INCB)
+//!   ucd/DerivedCoreProperties.txt   ─┘   (GCB, INCB, and the plain properties)
 //! ```
 //!
 //! The inputs are vendored and version-pinned, so a regeneration is a pure,
@@ -145,8 +145,10 @@ fn merge_tagged(mut ranges: Vec<(u32, u32, &'static str)>) -> Vec<(u32, u32, &'s
 
 fn gen_grapheme(version: &str) -> Result<String> {
     let gcb = gcb_ranges()?;
-    let ext = extended_pictographic()?;
+    let ext = property_ranges("emoji-data.txt", "Extended_Pictographic")?;
+    let presentation = property_ranges("emoji-data.txt", "Emoji_Presentation")?;
     let incb = incb_ranges()?;
+    let ignorable = property_ranges("DerivedCoreProperties.txt", "Default_Ignorable_Code_Point")?;
 
     let mut out = String::new();
     header(
@@ -179,9 +181,21 @@ fn gen_grapheme(version: &str) -> Result<String> {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
+        "/// Every Emoji_Presentation range: characters that are emoji on their own."
+    );
+    emit_ranges(&mut out, "EMOJI_PRESENTATION", &presentation);
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
         "/// Every Indic_Conjunct_Break range; the rest is `None`. For rule GB9c."
     );
     emit_tagged(&mut out, "INCB_RANGES", "Incb", &incb);
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/// Every Default_Ignorable_Code_Point range: characters with no glyph of their own."
+    );
+    emit_ranges(&mut out, "DEFAULT_IGNORABLE", &ignorable);
     Ok(out)
 }
 
@@ -244,12 +258,13 @@ fn incb_ranges() -> Result<Vec<(u32, u32, &'static str)>> {
     Ok(merge_tagged(ranges))
 }
 
-fn extended_pictographic() -> Result<Vec<(u32, u32)>> {
-    let text = read(&ucd("emoji-data.txt"))?;
+/// The ranges a UCD file lists for one yes-or-no property.
+fn property_ranges(file: &str, property: &str) -> Result<Vec<(u32, u32)>> {
+    let text = read(&ucd(file))?;
     Ok(merge(
         text.lines()
             .filter_map(ucd_fields)
-            .filter(|(_, _, f)| f.first() == Some(&"Extended_Pictographic"))
+            .filter(|(_, _, f)| f.first() == Some(&property))
             .map(|(lo, hi, _)| (lo, hi))
             .collect(),
     ))

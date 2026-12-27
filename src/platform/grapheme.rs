@@ -321,8 +321,27 @@ fn incb(c: char) -> Option<Incb> {
 /// can start) an emoji-form cluster. Public for the font layer, which uses it
 /// to route emoji clusters to the color emoji face.
 pub fn is_extended_pictographic(c: char) -> bool {
+    contains(EXTENDED_PICTOGRAPHIC, c)
+}
+
+/// Whether `c` has the Unicode `Emoji_Presentation` property: it is an emoji
+/// with nothing after it. A pictograph without it, such as a check mark, is
+/// text until an emoji selector follows.
+pub fn is_emoji_presentation(c: char) -> bool {
+    contains(EMOJI_PRESENTATION, c)
+}
+
+/// Whether `c` has the Unicode `Default_Ignorable_Code_Point` property: a
+/// variation selector, a joiner or another character that affects its
+/// neighbours and has no glyph of its own.
+pub fn is_default_ignorable(c: char) -> bool {
+    contains(DEFAULT_IGNORABLE, c)
+}
+
+/// Whether a sorted table of `(lo, hi)` ranges covers `c`.
+fn contains(table: &[(u32, u32)], c: char) -> bool {
     let u = c as u32;
-    EXTENDED_PICTOGRAPHIC
+    table
         .binary_search_by(|&(lo, hi)| {
             if u < lo {
                 Ordering::Greater

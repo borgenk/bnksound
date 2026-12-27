@@ -271,8 +271,8 @@ pub struct Glyph {
 }
 
 impl Glyph {
-    /// A glyph with no ink and no advance (a load failure or missing glyph).
-    fn empty() -> Self {
+    /// A glyph with no ink and no advance.
+    pub fn empty() -> Self {
         Glyph {
             left: 0,
             top: 0,

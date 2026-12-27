@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use crate::platform::emoji::{ColorGlyph, EmojiFont, wants_emoji};
 use crate::platform::fontconfig::{Fontconfig, ResolvedFace};
-use crate::platform::freetype::Face;
+use crate::platform::freetype::{Face, Glyph};
 use crate::platform::{fontconfig, grapheme};
 use crate::render::buffer::Color;
 use crate::render::desktop_font;
@@ -86,16 +86,6 @@ impl RasterSize {
     }
 }
 
-/// One rasterized glyph: its metrics and its coverage bitmap.
-struct CachedGlyph {
-    left: i32,
-    top: i32,
-    width: usize,
-    rows: usize,
-    advance: f32,
-    coverage: Vec<u8>,
-}
-
 /// A loaded font that draws and measures text.
 ///
 /// The cache sits behind a cell because drawing and measuring take the font by
@@ -107,7 +97,7 @@ pub struct Font {
     /// The family's bold face. None when it has none, in which case bold runs
     /// draw from the regular face.
     bold_face: Option<Face>,
-    cache: RefCell<HashMap<(RasterSize, char, bool), CachedGlyph>>,
+    cache: RefCell<HashMap<(RasterSize, char, bool), Glyph>>,
     /// The desktop's font DPI, which turns a UI size into the optical size the
     /// faces are set to.
     dpi: f32,
@@ -243,7 +233,11 @@ impl Font {
     /// what it genuinely lacks becomes a picture.
     fn color_glyph(&self, cluster: &str, size: RasterSize, bold: bool) -> Option<Rc<ColorGlyph>> {
         let face = self.face_for(bold);
-        if !wants_emoji(cluster, |ch| face.has_glyph(ch)) {
+        if !wants_emoji(
+            cluster,
+            |ch| face.has_glyph(ch),
+            |ch| self.fallback_face(ch).is_some(),
+        ) {
             return None;
         }
         // A color strike has no outlines, so only the pixel size reaches it.
@@ -297,7 +291,13 @@ impl Font {
     /// .notdef, so the cmap has to be asked before drawing rather than after.
     /// When nothing installed covers it, the style's face draws that .notdef,
     /// which at least makes the gap visible.
-    fn rasterize_for(&self, ch: char, size: RasterSize, bold: bool) -> CachedGlyph {
+    ///
+    /// A variation selector or a joiner has nothing to draw, and few fonts map
+    /// it, so it takes no part in that and is empty.
+    fn rasterize_for(&self, ch: char, size: RasterSize, bold: bool) -> Glyph {
+        if grapheme::is_default_ignorable(ch) {
+            return Glyph::empty();
+        }
         let primary = self.face_for(bold);
         if primary.has_glyph(ch) {
             return rasterize(primary, size, ch);
@@ -318,7 +318,7 @@ impl Font {
         ch: char,
         size: RasterSize,
         bold: bool,
-        f: impl FnOnce(&CachedGlyph) -> R,
+        f: impl FnOnce(&Glyph) -> R,
     ) -> R {
         let key = (size, ch, bold);
         if let Some(glyph) = self.cache.borrow().get(&key) {
@@ -497,17 +497,9 @@ fn open_text_face(found: &ResolvedFace) -> io::Result<Face> {
 }
 
 /// Rasterize one glyph at a size into an owned cache entry.
-fn rasterize(face: &Face, size: RasterSize, ch: char) -> CachedGlyph {
+fn rasterize(face: &Face, size: RasterSize, ch: char) -> Glyph {
     size.apply(face);
-    let g = face.rasterize(ch);
-    CachedGlyph {
-        left: g.left,
-        top: g.top,
-        width: g.width,
-        rows: g.rows,
-        advance: g.advance,
-        coverage: g.coverage,
-    }
+    face.rasterize(ch)
 }
 
 /// Map a UI font size to a FreeType pixel size, rounding to at least 1.
@@ -564,6 +556,24 @@ mod tests {
             _ => panic!("the same character answered differently twice"),
         }
         assert_eq!(f.fallbacks.borrow().len(), 1, "asked once, remembered");
+    }
+
+    /// Selectors and joiners affect the characters around them and have no glyph
+    /// of their own. A font without them would otherwise put a box beside every
+    /// character a selector follows.
+    #[test]
+    fn characters_with_nothing_to_draw_take_no_room() {
+        let f = font();
+        let plain = f.text_width("A", WHITE);
+        for hidden in ["\u{FE0F}", "\u{FE0E}", "\u{200D}", "\u{2060}", "\u{AD}"] {
+            let text = format!("A{hidden}");
+            assert_eq!(f.text_width(&text, WHITE), plain, "{hidden:?}");
+            let mut with = PixelBuffer::new(60, 40);
+            let mut without = PixelBuffer::new(60, 40);
+            f.draw_text(&mut with.painter(), 2, 2, &text, WHITE, 60);
+            f.draw_text(&mut without.painter(), 2, 2, "A", WHITE, 60);
+            assert_eq!(with.pixels(), without.pixels(), "{hidden:?}");
+        }
     }
 
     /// Most families ship bold as a file of its own next to the regular one. A

@@ -298,6 +298,23 @@ fn a_preferred_emoji_font_without_bitmaps_gives_way_to_one_that_has_them() {
     assert!(desktop.passes("child_draws_an_emoji_in_color"));
 }
 
+/// A studio microphone is text by default in Unicode, and few text fonts have
+/// it. With only the emoji font left to draw it, the picture beats a
+/// missing-glyph box.
+#[test]
+fn a_symbol_only_the_emoji_font_has_draws_in_color() {
+    let Some(desktop) = desktop_with_emoji("symbol-in-emoji-font") else {
+        return; // not installed here
+    };
+    assert!(desktop.passes("child_draws_a_lone_symbol_in_color"));
+}
+
+#[test]
+#[ignore = "runs in the child process the other tests start"]
+fn child_draws_a_lone_symbol_in_color() {
+    assert!(draws_in_color("\u{1F399}"));
+}
+
 /// Distributions and the Flatpak runtime each keep the emoji font in a folder
 /// of their own, so it is found by name wherever it is.
 #[test]

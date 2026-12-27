@@ -16,17 +16,23 @@ use crate::platform::shape::{ShapedGlyph, Shaper};
 
 /// Whether a grapheme cluster should render as color emoji. `mono_has` reports
 /// whether the text face can draw a character itself, so symbols the text font
-/// covers (dagger, copyright, box drawing) stay text.
+/// covers (dagger, copyright, box drawing) stay text. `fallback_has` reports
+/// the same for the fonts behind it.
 ///
 /// The rules, in order:
 /// - a text-presentation selector (U+FE0E) anywhere forces the text path;
-/// - a single scalar goes color only when it is `Extended_Pictographic` *and*
-///   the text face has no glyph for it (a smiley, not a copyright sign);
+/// - a single pictograph goes color only when the text face has no glyph for it.
+///   One that Unicode makes text by default (a check mark, not a smiley) also
+///   has to be missing from every fallback font;
 /// - a multi-scalar cluster goes color when it carries an emoji-presentation
 ///   selector (U+FE0F) or keycap (U+20E3), starts pictographic (ZWJ sequences,
 ///   skin tones), or starts with a regional indicator (flags). Anything else
 ///   (plain combining marks) is ordinary text.
-pub fn wants_emoji(cluster: &str, mono_has: impl Fn(char) -> bool) -> bool {
+pub fn wants_emoji(
+    cluster: &str,
+    mono_has: impl Fn(char) -> bool,
+    fallback_has: impl Fn(char) -> bool,
+) -> bool {
     let mut chars = cluster.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -35,7 +41,9 @@ pub fn wants_emoji(cluster: &str, mono_has: impl Fn(char) -> bool) -> bool {
         return false;
     }
     if chars.next().is_none() {
-        return grapheme::is_extended_pictographic(first) && !mono_has(first);
+        return grapheme::is_extended_pictographic(first)
+            && !mono_has(first)
+            && (grapheme::is_emoji_presentation(first) || !fallback_has(first));
     }
     cluster.contains('\u{FE0F}')
         || cluster.contains('\u{20E3}')
@@ -312,6 +320,12 @@ mod tests {
         EmojiFont::open()
     }
 
+    /// The routing with fallback fonts that have nothing, for the cases they
+    /// have no say in.
+    fn wants_emoji(cluster: &str, mono_has: impl Fn(char) -> bool) -> bool {
+        super::wants_emoji(cluster, mono_has, |_| false)
+    }
+
     #[test]
     fn wants_emoji_routes_clusters_correctly() {
         let mono_lacks = |_: char| false;
@@ -328,6 +342,15 @@ mod tests {
             !wants_emoji("\u{1F600}", mono_has),
             "the text face covers it"
         );
+        // A symbol that is text by default stays text while any font has it,
+        // and is a picture only when the choice is that or a missing glyph.
+        for symbol in ["\u{2714}", "\u{2733}", "\u{2764}", "\u{1F399}"] {
+            assert!(!super::wants_emoji(symbol, |_| false, |_| true), "{symbol}");
+            assert!(wants_emoji(symbol, mono_lacks), "{symbol}");
+            assert!(wants_emoji(&format!("{symbol}\u{fe0f}"), mono_lacks));
+        }
+        // An emoji by default does not wait for the fallback fonts.
+        assert!(super::wants_emoji("\u{1F600}", |_| false, |_| true));
         // Presentation selectors win in both directions.
         assert!(wants_emoji("\u{263A}\u{fe0f}", mono_has), "emoji selector");
         assert!(

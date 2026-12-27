@@ -8,8 +8,8 @@ Unicode version and committed so a build never touches the network.
 | File | Feeds | Property used |
 | --- | --- | --- |
 | `GraphemeBreakProperty.txt` | `src/platform/grapheme_tables.rs` | Grapheme_Cluster_Break |
-| `emoji-data.txt` | `src/platform/grapheme_tables.rs` | Extended_Pictographic (rule GB11) |
-| `DerivedCoreProperties.txt` | `src/platform/grapheme_tables.rs` | Indic_Conjunct_Break (rule GB9c) |
+| `emoji-data.txt` | `src/platform/grapheme_tables.rs` | Extended_Pictographic (rule GB11), Emoji_Presentation |
+| `DerivedCoreProperties.txt` | `src/platform/grapheme_tables.rs` | Indic_Conjunct_Break (rule GB9c), Default_Ignorable_Code_Point |
 | `GraphemeBreakTest.txt` | `grapheme.rs` test | the official UAX #29 conformance suite |
 
 `grapheme_tables.rs` is committed pre-generated, so a build reads none of these;
@@ -25,11 +25,12 @@ make tables
 
 Three of the four files are verbatim upstream. `DerivedCoreProperties.txt` is
 not: upstream it carries every derived property, around 13,900 lines, of which
-the only one read here is Indic_Conjunct_Break. The committed copy keeps the
-file header and that one section, which is this filter:
+two are read here. The committed copy keeps the file header and those two
+sections, which is this filter:
 
 ```sh
-awk 'NR<=9{print;next} /^# Derived Property: Indic_Conjunct_Break/{f=1} f'
+awk 'NR<=9{print;next}
+  /^# Derived Property:/{f=/Default_Ignorable_Code_Point|Indic_Conjunct_Break/} f'
 ```
 
 To check the trimmed copy against upstream, run the same filter on the original
@@ -37,7 +38,8 @@ and compare:
 
 ```sh
 curl -s https://www.unicode.org/Public/18.0.0/ucd/DerivedCoreProperties.txt \
-  | awk 'NR<=9{print;next} /^# Derived Property: Indic_Conjunct_Break/{f=1} f' \
+  | awk 'NR<=9{print;next}
+      /^# Derived Property:/{f=/Default_Ignorable_Code_Point|Indic_Conjunct_Break/} f' \
   | diff - DerivedCoreProperties.txt
 ```
 
