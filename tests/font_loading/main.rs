@@ -1,0 +1,177 @@
+//! Loading the desktop's font when what fontconfig answers with is unusual.
+//!
+//! fontconfig reads its configuration once per process, so each case runs the
+//! ignored test at the bottom in a child process that sees only the fonts the
+//! case installed for it.
+
+mod files;
+
+use std::ffi::OsStr;
+use std::fs;
+use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::process::Command;
+
+use crate::files::{FIXTURE_FAMILY, Outlines, install_fixture, write_bitmap_font};
+use bnksound::render::buffer::{Color, PixelBuffer};
+use bnksound::render::text::{Font, TextStyle};
+
+const ASCII: Range<u32> = 32..127;
+
+/// A desktop of its own: a font folder, a fontconfig setup that lists nothing
+/// else, and the GTK settings naming the interface font.
+struct Desktop {
+    root: PathBuf,
+}
+
+impl Desktop {
+    fn new(name: &str, font_name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("bnksound-{name}-{}", std::process::id()));
+        for dir in ["fonts", "cache", "config/gtk-4.0"] {
+            fs::create_dir_all(root.join(dir)).expect("create the desktop");
+        }
+        fs::write(
+            root.join("config/gtk-4.0/settings.ini"),
+            format!("[Settings]\ngtk-font-name={font_name} 10\n"),
+        )
+        .expect("write settings.ini");
+        let desktop = Desktop { root };
+        desktop.set_rules("");
+        desktop
+    }
+
+    /// Write the fontconfig setup, with rules a user could add to theirs.
+    fn set_rules(&self, rules: &str) {
+        let shown = self.root.display();
+        fs::write(
+            self.root.join("fonts.conf"),
+            format!(
+                "<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\
+                 <fontconfig><dir>{shown}/fonts</dir><cachedir>{shown}/cache</cachedir>\
+                 {rules}</fontconfig>"
+            ),
+        )
+        .expect("write fonts.conf");
+    }
+
+    fn fonts(&self) -> PathBuf {
+        self.root.join("fonts")
+    }
+
+    /// Whether the app's font loads here and leaves ink on a frame.
+    fn draws_text(&self) -> bool {
+        self.passes("child_loads_the_font_and_draws")
+    }
+
+    /// Run one of the ignored tests in a process that sees only this desktop.
+    fn passes(&self, child: &str) -> bool {
+        let out = Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", child, "--ignored"])
+            .env("FONTCONFIG_FILE", self.root.join("fonts.conf"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            // No portal, so the font name comes from settings.ini.
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .output()
+            .expect("run the child");
+        if !out.status.success() {
+            eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+        }
+        out.status.success()
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A desktop can be set to a bitmap font, which has nothing to draw at the
+/// sizes the interface asks for.
+#[test]
+fn a_font_without_outlines_gives_way_to_one_that_has_them() {
+    let desktop = Desktop::new("bitmap-font", "Tinybit");
+    install_fixture(&desktop.fonts());
+    write_bitmap_font(&desktop.fonts().join("tinybit.bdf"), "Tinybit", ASCII);
+    assert!(desktop.draws_text());
+}
+
+/// fontconfig answers from its cache, which still lists a font whose file has
+/// changed underneath it while the folder has not.
+#[test]
+fn a_font_that_does_not_open_gives_way_to_one_that_does() {
+    let desktop = Desktop::new("stale-font", "Tinybit");
+    let stale = desktop.fonts().join("tinybit.bdf");
+    install_fixture(&desktop.fonts());
+    write_bitmap_font(&stale, "Tinybit", ASCII);
+    assert!(desktop.draws_text(), "the first run builds the cache");
+    fs::write(&stale, b"not a font").expect("damage the font in place");
+    assert!(desktop.draws_text());
+}
+
+#[test]
+fn a_font_under_a_folder_name_that_is_not_utf8_draws() {
+    let desktop = Desktop::new("latin1-folder", FIXTURE_FAMILY);
+    let dir = desktop.fonts().join(OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir(&dir).expect("create the folder");
+    install_fixture(&dir);
+    assert!(desktop.draws_text());
+}
+
+/// A narrow cut can list the family it belongs to before its own name. Bold text
+/// beside it is still narrow.
+#[test]
+fn bold_comes_from_the_family_the_desktop_names() {
+    let desktop = Desktop::new("narrow-family", "Fixture Narrow");
+    let install = |font: Outlines, name: &str| font.write(&desktop.fonts().join(name));
+    let wide = || Outlines::from_fixture().named("Fixture", "Fixture");
+    let narrow = || {
+        Outlines::from_fixture()
+            .named("Fixture", "Fixture Narrow")
+            .condensed()
+            .half_size()
+    };
+    install(wide(), "wide.ttf");
+    install(wide().bold(), "wide-bold.ttf");
+    install(narrow(), "narrow.ttf");
+    install(narrow().bold(), "narrow-bold.ttf");
+    assert!(desktop.passes("child_bold_text_is_as_wide_as_regular"));
+}
+
+/// The desktop can name a family that is not installed. The regular face is then
+/// a substitute, and another family's bold does not belong beside it.
+#[test]
+fn a_substitute_without_a_bold_draws_bold_text_in_its_regular_face() {
+    let desktop = Desktop::new("substitute", "Nowhere");
+    install_fixture(&desktop.fonts());
+    Outlines::from_fixture()
+        .bold()
+        .half_size()
+        .write(&desktop.fonts().join("other.ttf"));
+    assert!(desktop.passes("child_bold_text_is_as_wide_as_regular"));
+}
+
+#[test]
+#[ignore = "runs in the child process the other tests start"]
+fn child_bold_text_is_as_wide_as_regular() {
+    let font = Font::load().expect("a font loads");
+    let style = TextStyle::new(13.0, Color::rgb(255, 255, 255));
+    let regular = font.text_width("Master", style);
+    assert_eq!(font.text_width("Master", style.bold()), regular);
+}
+
+#[test]
+#[ignore = "runs in the child process the other tests start"]
+fn child_loads_the_font_and_draws() {
+    let font = Font::load().expect("a font loads");
+    let mut buf = PixelBuffer::new(120, 32);
+    let background = buf.pixels()[0];
+    let style = TextStyle::new(13.0, Color::rgb(255, 255, 255));
+    let width = font.draw_text(&mut buf.painter(), 2, 2, "Master", style, 110);
+    assert!(width > 0, "the text has a width");
+    assert!(
+        buf.pixels().iter().any(|&p| p != background),
+        "the text leaves ink"
+    );
+}

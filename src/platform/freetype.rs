@@ -27,6 +27,8 @@ type FtLibrary = *mut c_void;
 /// FT_Face: a pointer to a struct whose fields this module reads.
 type FtFace = *mut FtFaceRec;
 
+/// FT_FACE_FLAG_SCALABLE: the face has outlines, not only bitmap strikes.
+const FT_FACE_FLAG_SCALABLE: c_long = 1 << 0;
 /// Rasterize to an 8-bit coverage bitmap (FT_LOAD_RENDER, default gray mode).
 const FT_LOAD_RENDER: i32 = 1 << 2;
 /// Ignore embedded bitmap strikes so an outline glyph renders to the 8-bit gray
@@ -223,8 +225,7 @@ struct FtSizeRec {
 }
 
 /// FT_FaceRec prefix up to size. bbox stands in for FT_BBox (four FT_Pos); the
-/// seven c_short fields are the ascender..underline run. Only glyph and size
-/// are read.
+/// seven c_short fields are the ascender..underline run.
 #[repr(C)]
 #[allow(dead_code)]
 struct FtFaceRec {
@@ -368,6 +369,13 @@ impl Face {
             hinting: Cell::new(Hinting::default()),
             optical: optical_axis(library.as_ptr(), face.as_ptr()),
         })
+    }
+
+    /// Whether the face has outlines, and so draws at any size. A face without
+    /// them holds only bitmaps at fixed sizes.
+    pub fn has_outlines(&self) -> bool {
+        // SAFETY: face is valid; face_flags is a plain field read.
+        unsafe { (*self.face.as_ptr()).face_flags & FT_FACE_FLAG_SCALABLE != 0 }
     }
 
     /// Select the pixel size FreeType renders and reports metrics at. A width of

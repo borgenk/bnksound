@@ -117,6 +117,9 @@ const FC_TRUE: c_int = 1;
 /// A face fontconfig picked: the file holding it, and which face inside.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedFace {
+    /// The family fontconfig settled on, which is not the one asked for when
+    /// that one is missing.
+    pub family: String,
     pub path: PathBuf,
     /// How the desktop wants this face grid-fitted.
     pub hinting: Hinting,
@@ -187,22 +190,32 @@ pub fn resolve(family: &str, weight: c_int) -> Option<ResolvedFace> {
     face_from_pattern(matched.0)
 }
 
-/// The file and face index a pattern names, or `None` when it has no file (a
-/// font that cannot be opened).
+/// A pattern's first value for a string property, or `None` when it has none.
 ///
-/// The pointer fontconfig writes points into the pattern's own storage, so the
-/// path is copied out before the pattern can be destroyed.
-fn face_from_pattern(pattern: *mut c_void) -> Option<ResolvedFace> {
-    let mut file: *mut c_uchar = std::ptr::null_mut();
-    // SAFETY: pattern is live; file is a live local written with a borrowed
-    // pointer valid for as long as the pattern.
-    let got = unsafe { FcPatternGetString(pattern, c"file".as_ptr(), 0, &mut file) };
-    if got != RESULT_MATCH || file.is_null() {
+/// # Safety
+/// `pattern` must be live. The string is the pattern's own storage, so it must
+/// not be used once the pattern is destroyed.
+unsafe fn first_string<'p>(pattern: *mut c_void, object: &CStr) -> Option<&'p CStr> {
+    let mut value: *mut c_uchar = std::ptr::null_mut();
+    // SAFETY: pattern is live; value is a live local.
+    let got = unsafe { FcPatternGetString(pattern, object.as_ptr(), 0, &mut value) };
+    if got != RESULT_MATCH || value.is_null() {
         return None;
     }
-    // SAFETY: fontconfig guarantees a nul-terminated string here.
-    let path = unsafe { CStr::from_ptr(file.cast::<c_char>()) };
+    // SAFETY: fontconfig strings are nul-terminated.
+    Some(unsafe { CStr::from_ptr(value.cast::<c_char>()) })
+}
+
+/// The file and face index a pattern names, or `None` when it has no file (a
+/// font that cannot be opened).
+fn face_from_pattern(pattern: *mut c_void) -> Option<ResolvedFace> {
+    // SAFETY: pattern is live, and both strings are copied before it can go.
+    let path = unsafe { first_string(pattern, c"file") }?;
     let path = PathBuf::from(OsStr::from_bytes(path.to_bytes()));
+    // SAFETY: as above.
+    let family = unsafe { first_string(pattern, c"family") }
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
     // A missing index means the first face, which is the common case. It is
     // load-bearing for a TrueType collection, where several faces share one
@@ -212,6 +225,7 @@ fn face_from_pattern(pattern: *mut c_void) -> Option<ResolvedFace> {
     unsafe { FcPatternGetInteger(pattern, c"index".as_ptr(), 0, &mut index) };
 
     Some(ResolvedFace {
+        family,
         path,
         index,
         hinting: hinting_of(pattern),
@@ -289,6 +303,21 @@ impl Fontconfig {
             return None;
         }
         Some(Fontconfig { set })
+    }
+
+    /// Every font in the ranking that has a file, best first.
+    pub fn faces(&self) -> impl Iterator<Item = ResolvedFace> {
+        // SAFETY: set is live and owned; fonts points at nfont patterns.
+        let (count, fonts) = unsafe { ((*self.set).nfont, (*self.set).fonts) };
+        (0..count).filter_map(move |i| {
+            // SAFETY: i is in 0..nfont, and the borrow of self keeps the set
+            // alive while the iterator is.
+            let font = unsafe { *fonts.add(i as usize) };
+            if font.is_null() {
+                return None;
+            }
+            face_from_pattern(font)
+        })
     }
 
     /// The font the system would use to draw `ch`: the first in the ranking

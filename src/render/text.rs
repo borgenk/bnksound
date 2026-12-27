@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::platform::emoji::{ColorGlyph, EmojiFont, wants_emoji};
-use crate::platform::fontconfig::Fontconfig;
+use crate::platform::fontconfig::{Fontconfig, ResolvedFace};
 use crate::platform::freetype::Face;
 use crate::platform::{fontconfig, grapheme};
 use crate::render::buffer::Color;
@@ -133,38 +133,54 @@ impl Font {
     /// Both faces come from fontconfig, so the app draws with the same family
     /// the rest of the desktop uses.
     pub fn load() -> io::Result<Self> {
-        let family = desktop_font::family();
-        let regular = fontconfig::resolve(&family, fontconfig::WEIGHT_REGULAR)
+        Self::load_family(&desktop_font::family(), desktop_font::dpi())
+    }
+
+    /// Load a family by name, regular and bold.
+    ///
+    /// fontconfig can name a font that does not open, because it answers from
+    /// a cache, or one with no outlines to draw text from. The best installed
+    /// font that works takes its place.
+    fn load_family(family: &str, dpi: f32) -> io::Result<Self> {
+        let configured = fontconfig::resolve(family, fontconfig::WEIGHT_REGULAR);
+        let (regular, face, asked) = configured
+            .and_then(|found| match open_text_face(&found) {
+                Ok(face) => Some((found, face, Some(family))),
+                Err(e) => {
+                    eprintln!("font: cannot use {family:?}: {e}; falling back to another");
+                    None
+                }
+            })
             .or_else(|| {
-                fontconfig::resolve(desktop_font::FALLBACK_FAMILY, fontconfig::WEIGHT_REGULAR)
+                Fontconfig::new()?
+                    .faces()
+                    .find_map(|found| open_text_face(&found).ok().map(|face| (found, face, None)))
             })
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("fontconfig found no font for {family:?} or a generic fallback"),
-                )
+                io::Error::new(io::ErrorKind::NotFound, "no installed font can draw text")
             })?;
+        let mut font = Self::from_face(face, dpi);
 
-        let mut font = Self::from_face(&regular.path, regular.index, desktop_font::dpi())?;
-        font.face.set_hinting(regular.hinting);
-
-        // A family with no bold of its own resolves to some other file, which
-        // would pair a foreign face with the regular one. Only take the bold
-        // when it comes from the same file.
-        font.bold_face = fontconfig::resolve(&family, fontconfig::WEIGHT_BOLD)
-            .filter(|bold| bold.path == regular.path && bold.index != regular.index)
-            .and_then(|bold| {
-                let face = Face::open(&bold.path, bold.index).ok()?;
-                face.set_hinting(regular.hinting);
-                Some(face)
-            });
+        // Bold is asked for by the name that gave the regular face. A narrow cut
+        // can list its parent family first, and that name has a wider bold.
+        //
+        // A family with no bold of its own resolves to its regular face again
+        // or to another family. Neither is a bold to pair with the regular.
+        let bold_of = asked.unwrap_or(&regular.family);
+        font.bold_face = fontconfig::resolve(bold_of, fontconfig::WEIGHT_BOLD)
+            .filter(|bold| bold.family == regular.family)
+            .filter(|bold| (&bold.path, bold.index) != (&regular.path, regular.index))
+            .and_then(|bold| open_text_face(&bold).ok());
 
         Ok(font)
     }
 
     /// Load a font from a specific file, with no bold face.
     pub fn from_path(path: &Path) -> io::Result<Self> {
-        Self::from_face(path, 0, desktop_font::DEFAULT_DPI)
+        Ok(Self::from_face(
+            Face::open(path, 0)?,
+            desktop_font::DEFAULT_DPI,
+        ))
     }
 
     /// Load a font from a file and nothing else. A character the file does not
@@ -183,10 +199,10 @@ impl Font {
         })
     }
 
-    /// Load one face of a font file.
-    fn from_face(path: &Path, index: i32, dpi: f32) -> io::Result<Self> {
-        Ok(Font {
-            face: Face::open(path, index)?,
+    /// A font that draws from `face`, with no bold.
+    fn from_face(face: Face, dpi: f32) -> Self {
+        Font {
+            face,
             bold_face: None,
             cache: RefCell::new(HashMap::new()),
             dpi,
@@ -194,7 +210,7 @@ impl Font {
             discovery: OnceCell::new(),
             fallbacks: RefCell::new(HashMap::new()),
             opened: RefCell::new(HashMap::new()),
-        })
+        }
     }
 
     /// The face a style draws from.
@@ -455,6 +471,20 @@ impl Font {
     }
 }
 
+/// Open a face to draw text from, fitted the way the desktop asks. One without
+/// outlines is an error, since it has no glyphs at the sizes text is drawn at.
+fn open_text_face(found: &ResolvedFace) -> io::Result<Face> {
+    let face = Face::open(&found.path, found.index)?;
+    if !face.has_outlines() {
+        return Err(io::Error::other(format!(
+            "{} has no outlines",
+            found.path.display()
+        )));
+    }
+    face.set_hinting(found.hinting);
+    Ok(face)
+}
+
 /// Rasterize one glyph at a size into an owned cache entry.
 fn rasterize(face: &Face, size: RasterSize, ch: char) -> CachedGlyph {
     size.apply(face);
@@ -523,6 +553,23 @@ mod tests {
             _ => panic!("the same character answered differently twice"),
         }
         assert_eq!(f.fallbacks.borrow().len(), 1, "asked once, remembered");
+    }
+
+    /// Most families ship bold as a file of its own next to the regular one. A
+    /// variable font holds both in one file.
+    #[test]
+    fn bold_is_found_whether_or_not_it_shares_the_regular_file() {
+        for family in ["Noto Sans", "DejaVu Sans", "Adwaita Sans"] {
+            let regular = fontconfig::resolve(family, fontconfig::WEIGHT_REGULAR);
+            if regular.is_none_or(|face| face.family != family) {
+                continue; // not installed here
+            }
+            let f = Font::load_family(family, desktop_font::DEFAULT_DPI).expect("load the family");
+            assert!(
+                f.text_width("Master volume", WHITE.bold()) > f.text_width("Master volume", WHITE),
+                "{family} draws bold runs from its bold face"
+            );
+        }
     }
 
     /// End-to-end proof that routing reaches the color pipeline: the run's ink
