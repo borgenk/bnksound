@@ -20,6 +20,8 @@ use crate::platform::shape::{ShapedGlyph, Shaper};
 /// the same for the fonts behind it.
 ///
 /// The rules, in order:
+/// - a cluster longer than any emoji Unicode defines is text, since a cluster
+///   can be as long as the string it comes from and shaping takes time to match;
 /// - a text-presentation selector (U+FE0E) anywhere forces the text path;
 /// - a single pictograph goes color only when the text face has no glyph for it.
 ///   One that Unicode makes text by default (a check mark, not a smiley) also
@@ -37,6 +39,9 @@ pub fn wants_emoji(
     let Some(first) = chars.next() else {
         return false;
     };
+    if cluster.len() > MAX_EMOJI_BYTES {
+        return false;
+    }
     if cluster.contains('\u{FE0E}') {
         return false;
     }
@@ -75,6 +80,20 @@ const EMOJI_FAMILIES: [&str; 2] = ["emoji", "Noto Color Emoji"];
 /// the furthest it may sit from the pen. The numbers behind all three come from
 /// the font file.
 const MAX_PICTURE_SIDE: i64 = 2048;
+
+/// The longest cluster taken for an emoji. Unicode's longest sequence, two
+/// people with skin tones kissing, is about half of this.
+const MAX_EMOJI_BYTES: usize = 64;
+
+/// The most glyphs a cluster may shape to. One the font has no single glyph for
+/// comes out as up to one per character, and Unicode's longest sequence has ten.
+/// The font decides the number, and each glyph is decoded to pixels.
+const MAX_CLUSTER_GLYPHS: usize = 16;
+
+/// How many rasterized clusters are kept, all sizes together. They come from
+/// text the app does not choose, so at the cap they are dropped and rasterized
+/// again as they are drawn.
+const MAX_CLUSTERS: usize = 512;
 
 /// Open the installed emoji font with its color strike selected, along with the
 /// strike's nominal size. `None` when no color font has strikes.
@@ -142,13 +161,18 @@ impl EmojiFont {
     /// cannot form it. Rasterized on first sight and cached after.
     pub fn glyph(&self, cluster: &str, target: u32) -> Option<Rc<ColorGlyph>> {
         let mut cache = self.glyphs.borrow_mut();
-        let by_cluster = cache.entry(target).or_default();
         // Borrow the cluster to probe: a hit returns without boxing it.
-        if let Some(hit) = by_cluster.get(cluster) {
+        if let Some(hit) = cache.get(&target).and_then(|sized| sized.get(cluster)) {
             return hit.clone();
         }
         let glyph = self.raster(cluster, target).map(Rc::new);
-        by_cluster.insert(cluster.into(), glyph.clone());
+        if cache.values().map(HashMap::len).sum::<usize>() >= MAX_CLUSTERS {
+            cache.clear();
+        }
+        cache
+            .entry(target)
+            .or_default()
+            .insert(cluster.into(), glyph.clone());
         glyph
     }
 
@@ -159,13 +183,11 @@ impl EmojiFont {
     }
 
     /// Shape `cluster` and keep the result only when the font can really form
-    /// it: at least one glyph and no `.notdef`.
+    /// it: at least one glyph, no more than an emoji can need, and no `.notdef`.
     fn shaped(&self, cluster: &str) -> Option<Vec<ShapedGlyph>> {
         let glyphs = self.shaper.shape(cluster);
-        if glyphs.is_empty() || glyphs.iter().any(|g| g.id == 0) {
-            return None;
-        }
-        Some(glyphs)
+        let formed = (1..=MAX_CLUSTER_GLYPHS).contains(&glyphs.len());
+        (formed && glyphs.iter().all(|g| g.id != 0)).then_some(glyphs)
     }
 
     /// How much a strike-sized measurement shrinks to land on `target` pixels.
@@ -457,6 +479,41 @@ mod tests {
             Rc::ptr_eq(&first, &second),
             "the second look-up must not re-rasterize"
         );
+    }
+
+    #[test]
+    fn a_cluster_longer_than_any_emoji_is_text() {
+        let couple =
+            "\u{1F469}\u{1F3FD}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1F48B}\u{200d}\u{1F468}\u{1F3FD}";
+        assert!(wants_emoji(couple, |_| false), "the longest real sequence");
+        let chain = "\u{1F469}\u{200d}".repeat(1000);
+        assert!(!wants_emoji(&chain, |_| false));
+    }
+
+    /// A font can turn one character into hundreds of glyphs. Ordinary text with
+    /// as many reaches the same check.
+    #[test]
+    fn a_run_of_more_glyphs_than_an_emoji_needs_is_not_drawn() {
+        let Some(font) = emoji() else {
+            return; // no color emoji font installed
+        };
+        let party = |count: usize| "\u{1F389}".repeat(count);
+        assert!(font.glyph(&party(MAX_CLUSTER_GLYPHS), 13).is_some());
+        assert!(font.glyph(&party(MAX_CLUSTER_GLYPHS + 1), 13).is_none());
+    }
+
+    #[test]
+    fn the_cluster_cache_stays_within_its_cap() {
+        let Some(font) = emoji() else { return };
+        let smiley = font.advance("\u{1F600}", 16);
+        for size in [16, 24] {
+            for ch in '\u{4E00}'..'\u{5000}' {
+                font.glyph(ch.encode_utf8(&mut [0; 4]), size);
+            }
+        }
+        let held: usize = font.glyphs.borrow().values().map(HashMap::len).sum();
+        assert!(held <= MAX_CLUSTERS, "{held} clusters held");
+        assert_eq!(font.advance("\u{1F600}", 16), smiley, "it rasterizes again");
     }
 
     #[test]

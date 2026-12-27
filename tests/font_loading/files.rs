@@ -18,6 +18,9 @@ pub fn install_fixture(dir: &Path) {
     fs::copy(FIXTURE, dir.join("test-font.ttf")).expect("install the fixture");
 }
 
+/// The fixture's glyph for a lowercase e.
+pub const E_GLYPH: u32 = 31;
+
 fn be32(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_be_bytes()).collect()
 }

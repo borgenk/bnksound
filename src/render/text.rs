@@ -86,6 +86,14 @@ impl RasterSize {
     }
 }
 
+/// How many glyphs, fallback answers and fallback fonts are held. All three
+/// grow with text the app does not choose, such as a stream's title, and one
+/// string can hold every character there is. At its cap a map is dropped whole
+/// and fills again as text is drawn.
+const MAX_GLYPHS: usize = 4096;
+const MAX_FALLBACKS: usize = 4096;
+const MAX_OPENED: usize = 32;
+
 /// A loaded font that draws and measures text.
 ///
 /// The cache sits behind a cell because drawing and measuring take the font by
@@ -268,7 +276,11 @@ impl Font {
                 fc.faces_for_char(ch)
                     .find_map(|found| self.open_once(&found))
             });
-        self.fallbacks.borrow_mut().insert(ch, found.clone());
+        let mut fallbacks = self.fallbacks.borrow_mut();
+        if fallbacks.len() >= MAX_FALLBACKS {
+            fallbacks.clear();
+        }
+        fallbacks.insert(ch, found.clone());
         found
     }
 
@@ -280,7 +292,13 @@ impl Font {
             return Some(face.clone());
         }
         let face = Rc::new(open_text_face(found).ok()?);
-        self.opened.borrow_mut().insert(key, face.clone());
+        let mut opened = self.opened.borrow_mut();
+        if opened.len() >= MAX_OPENED {
+            opened.clear();
+            // The answers hold the faces open too.
+            self.fallbacks.borrow_mut().clear();
+        }
+        opened.insert(key, face.clone());
         Some(face)
     }
 
@@ -326,6 +344,9 @@ impl Font {
         }
         let glyph = self.rasterize_for(ch, size, bold);
         let mut cache = self.cache.borrow_mut();
+        if cache.len() >= MAX_GLYPHS {
+            cache.clear();
+        }
         f(cache.entry(key).or_insert(glyph))
     }
 
@@ -556,6 +577,21 @@ mod tests {
             _ => panic!("the same character answered differently twice"),
         }
         assert_eq!(f.fallbacks.borrow().len(), 1, "asked once, remembered");
+    }
+
+    /// A title can hold any character, so what one leaves behind is bounded, and
+    /// text drawn before the caches were dropped draws the same after.
+    #[test]
+    fn text_from_outside_cannot_grow_the_caches_past_their_caps() {
+        let f = font();
+        let before = f.text_width("Master", WHITE);
+        for ch in '\u{21}'..'\u{3000}' {
+            f.text_width(ch.encode_utf8(&mut [0; 4]), WHITE);
+            assert!(f.cache.borrow().len() <= MAX_GLYPHS);
+            assert!(f.fallbacks.borrow().len() <= MAX_FALLBACKS);
+            assert!(f.opened.borrow().len() <= MAX_OPENED);
+        }
+        assert_eq!(f.text_width("Master", WHITE), before);
     }
 
     /// Selectors and joiners affect the characters around them and have no glyph

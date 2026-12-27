@@ -6,16 +6,17 @@
 
 mod files;
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::files::{
-    FIXTURE, FIXTURE_FAMILY, Outlines, SPACE_GLYPH, install_fixture, write_bitmap_font,
+    E_GLYPH, FIXTURE, FIXTURE_FAMILY, Outlines, SPACE_GLYPH, install_fixture, write_bitmap_font,
 };
 use bnksound::platform::fontconfig::{WEIGHT_REGULAR, resolve};
 use bnksound::render::buffer::{Color, PixelBuffer};
@@ -25,6 +26,9 @@ const ASCII: Range<u32> = 32..127;
 
 /// A character the fixture font does not have.
 const MISSING: char = '\u{E123}';
+
+/// Characters to give a font each, well past the number kept open.
+const SCATTERED: RangeInclusive<char> = '\u{E200}'..='\u{E24F}';
 
 /// A desktop of its own: a font folder, a fontconfig setup that lists nothing
 /// else, and the GTK settings naming the interface font.
@@ -278,6 +282,42 @@ fn child_bold_text_is_as_wide_as_regular() {
     let style = TextStyle::new(13.0, Color::rgb(255, 255, 255));
     let regular = font.text_width("Master", style);
     assert_eq!(font.text_width("Master", style.bold()), regular);
+}
+
+/// Text from outside can hold characters from any number of fonts, and an open
+/// font keeps its file mapped.
+#[test]
+fn fonts_opened_for_single_characters_do_not_all_stay_open() {
+    let desktop = Desktop::new("many-fonts", FIXTURE_FAMILY);
+    install_fixture(&desktop.fonts());
+    for (i, ch) in SCATTERED.enumerate() {
+        Outlines::from_fixture()
+            .covering_only(ch, E_GLYPH)
+            .write(&desktop.fonts().join(format!("only-{i}.ttf")));
+    }
+    assert!(desktop.passes("child_draws_from_many_fonts"));
+}
+
+#[test]
+#[ignore = "runs in the child process the other tests start"]
+fn child_draws_from_many_fonts() {
+    let font = Font::load().expect("a font loads");
+    let open_fonts = || {
+        let maps = fs::read_to_string("/proc/self/maps").expect("read the mappings");
+        let paths = maps.lines().filter_map(|line| line.split('/').next_back());
+        paths
+            .filter(|name| name.starts_with("only-"))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    let mut most = 0;
+    for ch in SCATTERED {
+        drawn(&font, &ch.to_string());
+        most = most.max(open_fonts());
+    }
+    assert!(most > 1, "fallback fonts are kept open for the next use");
+    assert!(most < SCATTERED.count() / 2, "{most} fonts were open");
 }
 
 /// A user can prefer an emoji font this cannot draw from. An installed one that
