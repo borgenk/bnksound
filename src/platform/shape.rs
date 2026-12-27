@@ -164,16 +164,12 @@ impl Drop for Shaper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::emoji::open_emoji_face;
     use crate::platform::freetype::Face;
 
     /// The color emoji font, or `None` on a machine without one.
     fn emoji_face() -> Option<Face> {
-        let path = ["/usr/share/fonts/noto/NotoColorEmoji.ttf"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).exists())?;
-        let face = Face::open(std::path::Path::new(path), 0).ok()?;
-        face.select_first_strike()?;
-        Some(face)
+        open_emoji_face().map(|(face, _)| face)
     }
 
     #[test]

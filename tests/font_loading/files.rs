@@ -103,6 +103,16 @@ impl Outlines {
         self
     }
 
+    /// Carry the two tables that put color in layers over the outlines, as some
+    /// emoji fonts are built. No glyph has a layer.
+    pub fn with_color_layers(mut self) -> Self {
+        self.tables.insert(*b"COLR", vec![0; 14]);
+        // One palette of one color.
+        let cpal = be32(&[1, 0x0001_0001, 14, 0x0000_0000, 0xFFFF_0000]);
+        self.tables.insert(*b"CPAL", cpal);
+        self
+    }
+
     pub fn write(self, path: &Path) {
         let mut header = self.version;
         header.extend((self.tables.len() as u16).to_be_bytes());

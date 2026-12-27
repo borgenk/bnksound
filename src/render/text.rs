@@ -242,11 +242,12 @@ impl Font {
     /// the UI font draws itself (copyright, dagger, arrows) stay text and only
     /// what it genuinely lacks becomes a picture.
     fn color_glyph(&self, cluster: &str, size: RasterSize, bold: bool) -> Option<Rc<ColorGlyph>> {
-        let emoji = self.emoji()?;
         let face = self.face_for(bold);
-        wants_emoji(cluster, |ch| face.has_glyph(ch)).then_some(())?;
+        if !wants_emoji(cluster, |ch| face.has_glyph(ch)) {
+            return None;
+        }
         // A color strike has no outlines, so only the pixel size reaches it.
-        emoji.glyph(cluster, size.px)
+        self.emoji()?.glyph(cluster, size.px)
     }
 
     /// The advance of one grapheme cluster: its color glyph's when it routes to
@@ -580,6 +581,21 @@ mod tests {
                 "{family} draws bold runs from its bold face"
             );
         }
+    }
+
+    /// The emoji font and the fallback ranking are both costly to open, and a
+    /// window of plain labels needs neither.
+    #[test]
+    fn plain_text_opens_neither_the_emoji_font_nor_the_fallback_ranking() {
+        let f = font();
+        let mut buf = PixelBuffer::new(200, 40);
+        f.draw_text(&mut buf.painter(), 2, 2, "Master 42%", WHITE, 200);
+        f.text_width("Master 42%", WHITE.bold());
+        assert!(f.emoji.get().is_none(), "no emoji was drawn");
+        assert!(f.discovery.get().is_none(), "the font has every character");
+
+        f.text_width("\u{1F389}", WHITE);
+        assert!(f.emoji.get().is_some(), "an emoji asks for the emoji font");
     }
 
     /// End-to-end proof that routing reaches the color pipeline: the run's ink

@@ -10,12 +10,14 @@ use std::ffi::OsStr;
 use std::fs;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::files::{
     FIXTURE, FIXTURE_FAMILY, Outlines, SPACE_GLYPH, install_fixture, write_bitmap_font,
 };
+use bnksound::platform::fontconfig::{WEIGHT_REGULAR, resolve};
 use bnksound::render::buffer::{Color, PixelBuffer};
 use bnksound::render::text::{Font, TextStyle};
 
@@ -99,6 +101,27 @@ impl Drop for Desktop {
     }
 }
 
+/// A desktop holding the fixture and the system's emoji font, or `None` on a
+/// machine without one.
+fn desktop_with_emoji(name: &str) -> Option<Desktop> {
+    let emoji = resolve("Noto Color Emoji", WEIGHT_REGULAR)
+        .filter(|found| found.family == "Noto Color Emoji")?;
+    let desktop = Desktop::new(name, FIXTURE_FAMILY);
+    install_fixture(&desktop.fonts());
+    symlink(&emoji.path, desktop.fonts().join("emoji.ttf")).expect("install the emoji font");
+    Some(desktop)
+}
+
+/// Whether white text drawn on black leaves a pixel that is not gray, which
+/// only a color strike does.
+fn draws_in_color(text: &str) -> bool {
+    let font = Font::load().expect("a font loads");
+    drawn(&font, text).pixels().iter().any(|&p| {
+        let [_, r, g, b] = p.to_be_bytes();
+        r != g || g != b
+    })
+}
+
 /// A desktop can be set to a bitmap font, which has nothing to draw at the
 /// sizes the interface asks for.
 #[test]
@@ -140,6 +163,19 @@ fn a_character_only_a_bitmap_font_has_shows_as_missing() {
     install_fixture(&desktop.fonts());
     let only = MISSING as u32..MISSING as u32 + 1;
     write_bitmap_font(&desktop.fonts().join("tinybit.bdf"), "Tinybit", only);
+    assert!(desktop.passes("child_draws_the_missing_character"));
+}
+
+/// A font with its color in layers lists characters whose own outline is empty,
+/// so drawing one from it as text leaves a blank.
+#[test]
+fn a_character_only_a_layered_color_font_has_shows_as_missing() {
+    let desktop = Desktop::new("layered-fallback", FIXTURE_FAMILY);
+    install_fixture(&desktop.fonts());
+    Outlines::from_fixture()
+        .covering_only(MISSING, SPACE_GLYPH)
+        .with_color_layers()
+        .write(&desktop.fonts().join("layered.ttf"));
     assert!(desktop.passes("child_draws_the_missing_character"));
 }
 
@@ -242,6 +278,40 @@ fn child_bold_text_is_as_wide_as_regular() {
     let style = TextStyle::new(13.0, Color::rgb(255, 255, 255));
     let regular = font.text_width("Master", style);
     assert_eq!(font.text_width("Master", style.bold()), regular);
+}
+
+/// A user can prefer an emoji font this cannot draw from. An installed one that
+/// works is found all the same.
+#[test]
+fn a_preferred_emoji_font_without_bitmaps_gives_way_to_one_that_has_them() {
+    let Some(desktop) = desktop_with_emoji("emoji-preference") else {
+        return; // not installed here
+    };
+    let prefer = |family: &str| {
+        format!(
+            "<match target=\"pattern\"><test name=\"family\"><string>{family}</string></test>\
+             <edit name=\"family\" mode=\"prepend\" binding=\"strong\">\
+             <string>{FIXTURE_FAMILY}</string></edit></match>"
+        )
+    };
+    desktop.set_rules(&(prefer("emoji") + &prefer("Noto Color Emoji")));
+    assert!(desktop.passes("child_draws_an_emoji_in_color"));
+}
+
+/// Distributions and the Flatpak runtime each keep the emoji font in a folder
+/// of their own, so it is found by name wherever it is.
+#[test]
+fn an_emoji_font_in_any_folder_draws_in_color() {
+    let Some(desktop) = desktop_with_emoji("emoji-folder") else {
+        return; // not installed here
+    };
+    assert!(desktop.passes("child_draws_an_emoji_in_color"));
+}
+
+#[test]
+#[ignore = "runs in the child process the other tests start"]
+fn child_draws_an_emoji_in_color() {
+    assert!(draws_in_color("\u{1F389}"));
 }
 
 #[test]

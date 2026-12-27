@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::platform::fontconfig::Fontconfig;
 use crate::platform::freetype::{ColorStrike, Face};
 use crate::platform::grapheme;
 use crate::platform::pixel::{premultiplied_over, resample_argb, straight_from_premultiplied};
@@ -44,7 +45,8 @@ pub fn wants_emoji(cluster: &str, mono_has: impl Fn(char) -> bool) -> bool {
 
 /// A rasterized emoji cluster at display size: straight (unpremultiplied)
 /// `0xAARRGGBB` pixels, row-major, plus the pen metrics a coverage glyph
-/// carries. The blitter draws straight out of it.
+/// carries. The blitter draws straight out of it. The default has no ink.
+#[derive(Default)]
 pub struct ColorGlyph {
     /// Horizontal offset from the pen to the bitmap's left edge.
     pub left: i32,
@@ -57,13 +59,30 @@ pub struct ColorGlyph {
     pub argb: Vec<u32>,
 }
 
-/// Where distros install the Noto color emoji font. A machine with none of
-/// these simply has no emoji, and every cluster falls back to the text path.
-const EMOJI_FONTS: &[&str] = &[
-    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
-    "/usr/share/fonts/google-noto/NotoColorEmoji.ttf",
-    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-];
+/// The families asked for an emoji font, in order. The alias is the user's own
+/// preference.
+const EMOJI_FAMILIES: [&str; 2] = ["emoji", "Noto Color Emoji"];
+
+/// The longest side a cluster's picture may have, before and after scaling, and
+/// the furthest it may sit from the pen. The numbers behind all three come from
+/// the font file.
+const MAX_PICTURE_SIDE: i64 = 2048;
+
+/// Open the installed emoji font with its color strike selected, along with the
+/// strike's nominal size. `None` when no color font has strikes.
+///
+/// An emoji font comes as bitmaps or as outlines in color, and one family name
+/// can cover both, so the first match may not be one this can draw from. The
+/// other color fonts stand behind it.
+pub(crate) fn open_emoji_face() -> Option<(Face, f32)> {
+    Fontconfig::new(&EMOJI_FAMILIES)?
+        .color_faces()
+        .find_map(|found| {
+            let face = Face::open(&found.path, found.index).ok()?;
+            let strike = face.select_color_strike()?;
+            Some((face, strike))
+        })
+}
 
 /// Rasterized clusters, keyed by target pixel size then by cluster bytes.
 /// Splitting on the size (a cheap `u32` key) lets the inner lookup borrow the
@@ -96,15 +115,10 @@ pub struct EmojiFont {
 }
 
 impl EmojiFont {
-    /// Open the first installed emoji font, or `None` when there is none, the
-    /// font has no bitmap strikes (an outline-only build), or the shaper cannot
-    /// bind to it.
+    /// Open the system's emoji font, or `None` when there is none to draw from
+    /// or the shaper cannot bind to it.
     pub fn open() -> Option<Self> {
-        let path = EMOJI_FONTS
-            .iter()
-            .find(|p| std::path::Path::new(p).exists())?;
-        let face = Face::open(std::path::Path::new(path), 0).ok()?;
-        let strike = face.select_first_strike()?;
+        let (face, strike) = open_emoji_face()?;
         // SAFETY: the face handle is valid and has a size selected. Both move
         // into the struct below, whose field order drops the shaper first.
         let shaper = unsafe { Shaper::from_ft_face(face.ft_face_ptr()) }?;
@@ -156,6 +170,9 @@ impl EmojiFont {
     /// resample once to the target size. Emoji clusters almost always shape to
     /// a single glyph, so the composite loop usually runs once.
     ///
+    /// A cluster with no ink, or whose picture has no sane size, still answers
+    /// with the advance it shaped to, so layout does not depend on the pixels.
+    ///
     /// The pipeline stays *premultiplied* (as FreeType decodes it) through
     /// compositing and resampling, and un-premultiplies only the final
     /// display-size pixels. Filtering straight alpha would mix the black of
@@ -164,28 +181,28 @@ impl EmojiFont {
         let shaped = self.shaped(cluster)?;
         let scale = self.scale(target);
         let (placed, pen) = self.place_strikes(&shaped);
-        let advance = pen * scale;
-        if placed.is_empty() {
-            // Shaped but inkless; keep the advance so layout stays consistent.
-            return Some(ColorGlyph {
-                left: 0,
-                top: 0,
-                width: 0,
-                rows: 0,
-                advance,
-                argb: Vec::new(),
-            });
-        }
+        Some(ColorGlyph {
+            advance: pen * scale,
+            ..Self::picture(&placed, scale).unwrap_or_default()
+        })
+    }
+
+    /// The placed strikes as one picture at display size, with no advance.
+    /// `None` when there is no ink or a side is past [`MAX_PICTURE_SIDE`].
+    fn picture(placed: &[Placed], scale: f32) -> Option<ColorGlyph> {
         let Composited {
             x0,
             top,
             w,
             h,
             argb,
-        } = Self::composite(&placed);
-        let dst_w = ((w as f32) * scale).round().max(1.0) as i32;
-        let dst_h = ((h as f32) * scale).round().max(1.0) as i32;
-        let argb: Vec<u32> = resample_argb(&argb, w as u32, h as u32, dst_w, dst_h)
+        } = Self::composite(placed)?;
+        let side = |len: usize| {
+            let scaled = (len as f32 * scale).round().max(1.0);
+            (scaled <= MAX_PICTURE_SIDE as f32).then_some(scaled as i32)
+        };
+        let (dst_w, dst_h) = (side(w)?, side(h)?);
+        let argb = resample_argb(&argb, w as u32, h as u32, dst_w, dst_h)
             .into_iter()
             .map(straight_from_premultiplied)
             .collect();
@@ -194,7 +211,7 @@ impl EmojiFont {
             top: (top as f32 * scale).round() as i32,
             width: dst_w as usize,
             rows: dst_h as usize,
-            advance,
+            advance: 0.0,
             argb,
         })
     }
@@ -210,8 +227,8 @@ impl EmojiFont {
             if let Some(bitmap) = self.face.color_strike(g.id) {
                 // x/y are the bitmap's left and top edges relative to the pen
                 // origin and baseline.
-                let x = (pen + g.x_offset).round() as i32 + bitmap.left;
-                let y = bitmap.top + g.y_offset.round() as i32;
+                let x = i64::from((pen + g.x_offset).round() as i32) + i64::from(bitmap.left);
+                let y = i64::from(g.y_offset.round() as i32) + i64::from(bitmap.top);
                 placed.push(Placed { x, y, bitmap });
             }
             pen += g.x_advance;
@@ -222,18 +239,29 @@ impl EmojiFont {
     /// Composite the placed strikes into one premultiplied, strike-sized canvas.
     /// A single pass over the strikes finds the union box (top-left `x0`/`top`,
     /// size `w` x `h`); a second blends each strike onto the canvas with
-    /// premultiplied source-over. Only called for a non-empty placement.
-    fn composite(placed: &[Placed]) -> Composited {
+    /// premultiplied source-over. `None` when nothing was placed or the box is
+    /// too large or too far from the pen to be real.
+    fn composite(placed: &[Placed]) -> Option<Composited> {
+        if placed.is_empty() {
+            return None;
+        }
         // The union box of every placed bitmap, still in strike space, folded in
         // one pass: x0/x1 are the horizontal extent, top/bottom the vertical.
-        let (mut x0, mut x1, mut top, mut bottom) = (i32::MAX, i32::MIN, i32::MIN, i32::MAX);
+        let (mut x0, mut x1, mut top, mut bottom) = (i64::MAX, i64::MIN, i64::MIN, i64::MAX);
         for p in placed {
             x0 = x0.min(p.x);
-            x1 = x1.max(p.x + p.bitmap.width as i32);
+            x1 = x1.max(p.x + p.bitmap.width as i64);
             top = top.max(p.y);
-            bottom = bottom.min(p.y - p.bitmap.rows as i32);
+            bottom = bottom.min(p.y - p.bitmap.rows as i64);
         }
-        let (w, h) = ((x1 - x0).max(0) as usize, (top - bottom).max(0) as usize);
+        let (w, h) = (x1 - x0, top - bottom);
+        if [w, h, x0.abs(), top.abs()]
+            .iter()
+            .any(|&v| v > MAX_PICTURE_SIDE)
+        {
+            return None;
+        }
+        let (w, h) = (w as usize, h as usize);
         let mut argb = vec![0u32; w * h];
         for p in placed {
             for row in 0..p.bitmap.rows {
@@ -246,29 +274,29 @@ impl EmojiFont {
                 }
             }
         }
-        Composited {
+        Some(Composited {
             x0,
             top,
             w,
             h,
             argb,
-        }
+        })
     }
 }
 
 /// A decoded strike positioned in strike space: `x`/`y` are the bitmap's left
 /// and top edges relative to the pen origin and baseline.
 struct Placed {
-    x: i32,
-    y: i32,
+    x: i64,
+    y: i64,
     bitmap: ColorStrike,
 }
 
 /// A composited, premultiplied, strike-sized canvas: its top-left corner in
 /// strike space (`x0`, `top`) and the `w` x `h` `argb` pixels.
 struct Composited {
-    x0: i32,
-    top: i32,
+    x0: i64,
+    top: i64,
     w: usize,
     h: usize,
     argb: Vec<u32>,
@@ -314,6 +342,47 @@ mod tests {
             mono_has
         ));
         assert!(wants_emoji("1\u{fe0f}\u{20e3}", mono_has));
+    }
+
+    fn strike_at(x: i64, y: i64) -> Placed {
+        Placed {
+            x,
+            y,
+            bitmap: ColorStrike {
+                left: 0,
+                top: 0,
+                width: 2,
+                rows: 2,
+                argb: vec![0xffff_ffff; 4],
+            },
+        }
+    }
+
+    #[test]
+    fn strikes_side_by_side_make_one_picture() {
+        let glyph = EmojiFont::picture(&[strike_at(0, 2), strike_at(2, 2)], 2.0)
+            .expect("an ordinary cluster draws");
+        assert_eq!((glyph.width, glyph.rows), (8, 4));
+        assert_eq!((glyph.left, glyph.top), (0, 4));
+        assert_eq!(glyph.argb.len(), 32);
+    }
+
+    /// A font's offsets are signed 32-bit numbers it can set to anything, and
+    /// its strike size divides the scale. None of it may size an allocation.
+    #[test]
+    fn a_picture_with_hostile_numbers_draws_nothing() {
+        let far = i64::from(i32::MAX) * 2;
+        for placed in [
+            vec![strike_at(0, 0), strike_at(far, 0)],
+            vec![strike_at(0, -far), strike_at(0, far)],
+            vec![strike_at(far, 0)],
+            vec![strike_at(0, -far)],
+        ] {
+            assert!(EmojiFont::picture(&placed, 1.0).is_none());
+        }
+        assert!(EmojiFont::picture(&[strike_at(0, 0)], 1e9).is_none());
+        assert!(EmojiFont::picture(&[strike_at(0, 0)], f32::INFINITY).is_none());
+        assert!(EmojiFont::picture(&[], 1.0).is_none());
     }
 
     #[test]

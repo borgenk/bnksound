@@ -29,6 +29,8 @@ type FtFace = *mut FtFaceRec;
 
 /// FT_FACE_FLAG_SCALABLE: the face has outlines, not only bitmap strikes.
 const FT_FACE_FLAG_SCALABLE: c_long = 1 << 0;
+/// FT_FACE_FLAG_COLOR: the face has color glyphs.
+const FT_FACE_FLAG_COLOR: c_long = 1 << 14;
 /// Rasterize to an 8-bit coverage bitmap (FT_LOAD_RENDER, default gray mode).
 const FT_LOAD_RENDER: i32 = 1 << 2;
 /// Ignore embedded bitmap strikes so an outline glyph renders to the 8-bit gray
@@ -282,6 +284,10 @@ impl Glyph {
     }
 }
 
+/// The longest side a color strike may have. Its size comes from the font file,
+/// and real ones are a few hundred pixels at most.
+const MAX_STRIKE_SIDE: usize = 1024;
+
 /// One glyph's decoded color strike: premultiplied `0xAARRGGBB`, row-major,
 /// tightly packed, plus its placement relative to the pen and baseline. Owned,
 /// so the FreeType glyph slot is not borrowed past the call that filled it.
@@ -496,16 +502,20 @@ impl Face {
     }
 
     /// Select this face's first bitmap strike and report its nominal pixel
-    /// size, or `None` when the face has no strikes (an outline-only build).
+    /// size, or `None` when the face has no strikes in color (a text font, or
+    /// an emoji font drawn from outlines).
     ///
     /// A color bitmap font carries fixed sizes rather than scalable outlines,
     /// so a size must be chosen from what it ships and the result scaled to the
     /// text size afterwards. Noto Color Emoji ships exactly one strike, so this
     /// runs once at open and is never re-selected.
-    pub fn select_first_strike(&self) -> Option<f32> {
-        // SAFETY: face is valid; num_fixed_sizes is a plain field read.
-        let strikes = unsafe { (*self.face.as_ptr()).num_fixed_sizes };
-        if strikes <= 0 {
+    pub fn select_color_strike(&self) -> Option<f32> {
+        // SAFETY: face is valid; both are plain field reads.
+        let (strikes, flags) = unsafe {
+            let face = self.face.as_ptr();
+            ((*face).num_fixed_sizes, (*face).face_flags)
+        };
+        if strikes <= 0 || flags & FT_FACE_FLAG_COLOR == 0 {
             return None;
         }
         // SAFETY: strike 0 exists, checked above.
@@ -520,7 +530,8 @@ impl Face {
     }
 
     /// Decode `glyph_index`'s color strike into premultiplied ARGB, or `None`
-    /// for a load failure or a glyph that is not a color bitmap.
+    /// for a load failure, a glyph that is not a color bitmap, or one larger
+    /// than any real strike.
     ///
     /// Takes a glyph index rather than a character because the shaper resolves
     /// a whole cluster (a flag, a ZWJ family) to one ligature glyph that no
@@ -546,12 +557,20 @@ impl Face {
         if slot.bitmap.pixel_mode != FT_PIXEL_MODE_BGRA {
             return None;
         }
+        let (width, rows) = (slot.bitmap.width as usize, slot.bitmap.rows as usize);
+        if width > MAX_STRIKE_SIDE || rows > MAX_STRIKE_SIDE {
+            return None;
+        }
+        let argb = copy_bgra(&slot.bitmap);
+        if argb.is_empty() {
+            return None;
+        }
         Some(ColorStrike {
             left: slot.bitmap_left,
             top: slot.bitmap_top,
-            width: slot.bitmap.width as usize,
-            rows: slot.bitmap.rows as usize,
-            argb: copy_bgra(&slot.bitmap),
+            width,
+            rows,
+            argb,
         })
     }
 

@@ -248,10 +248,12 @@ fn face_from_pattern(pattern: *mut c_void) -> Option<ResolvedFace> {
 /// once instead and answering from the charsets fontconfig already holds in
 /// memory turns each later question into a walk over bitset tests.
 ///
-/// Only fonts with outlines are offered. The rest are skipped here because a
-/// query cannot exclude them: its properties decide the order, not who is in
-/// the list. For the same reason the list is not trimmed. Trimming drops a font
-/// whose characters the ones above it have, counting the ones skipped here.
+/// Text is offered only fonts with outlines and no color. A color font can list
+/// a character whose own outline is empty, with the ink in layers this does not
+/// draw. They are skipped here because a query cannot exclude a font: its
+/// properties decide the order, not who is in the list. For the same reason the
+/// list is not trimmed. Trimming drops a font whose characters the ones above
+/// it have, counting the ones skipped here.
 pub struct Fontconfig {
     /// What was asked for. fontconfig needs it again to finish a font picked
     /// from the ranking, which is where the desktop's hinting comes in.
@@ -321,7 +323,14 @@ impl Fontconfig {
 
     /// Every font in the ranking that text can be drawn from, best first.
     pub fn faces(&self) -> impl Iterator<Item = ResolvedFace> {
-        self.patterns().filter_map(|font| self.finish(font))
+        self.patterns(is_for_text)
+            .filter_map(|font| self.finish(font))
+    }
+
+    /// Every color font in the ranking, best first. What form its color takes,
+    /// bitmaps or layered outlines, is only known once it is open.
+    pub fn color_faces(&self) -> impl Iterator<Item = ResolvedFace> {
+        self.patterns(is_color).filter_map(|font| self.finish(font))
     }
 
     /// The fonts that can draw `ch`, best first. The system would use the first
@@ -330,7 +339,7 @@ impl Fontconfig {
         // SAFETY: coverage is live and owned.
         let covered = unsafe { charset_has(self.coverage, ch) };
         covered
-            .then(|| self.patterns())
+            .then(|| self.patterns(is_for_text))
             .into_iter()
             .flatten()
             .filter(move |&font| {
@@ -345,9 +354,9 @@ impl Fontconfig {
             .filter_map(|font| self.finish(font))
     }
 
-    /// The ranked patterns that have outlines. Borrowed from the set, and never
+    /// The ranked patterns `wanted` accepts. Borrowed from the set, and never
     /// freed by a caller.
-    fn patterns(&self) -> impl Iterator<Item = *mut c_void> {
+    fn patterns(&self, wanted: fn(*mut c_void) -> bool) -> impl Iterator<Item = *mut c_void> {
         // SAFETY: set is live and owned; fonts points at nfont patterns.
         let (count, fonts) = unsafe {
             let set = self.set.as_ref();
@@ -356,7 +365,7 @@ impl Fontconfig {
         (0..count)
             // SAFETY: i is in 0..nfont, and callers hold self while iterating.
             .map(move |i| unsafe { *fonts.add(i as usize) })
-            .filter(|&font| !font.is_null() && has_outlines(font))
+            .filter(move |&font| !font.is_null() && wanted(font))
     }
 
     /// Complete a ranked font the way `FcFontMatch` completes its answer. A
@@ -396,12 +405,22 @@ unsafe fn charset_has(charset: *mut c_void, ch: char) -> bool {
     !charset.is_null() && unsafe { FcCharSetHasChar(charset, ch as u32) } == FC_TRUE
 }
 
-/// Whether a font pattern describes a face with outlines.
-fn has_outlines(pattern: *mut c_void) -> bool {
-    let mut outline: c_int = FC_FALSE;
-    // SAFETY: pattern is live; outline is a live local.
-    let found = unsafe { FcPatternGetBool(pattern, c"outline".as_ptr(), 0, &mut outline) };
-    found == RESULT_MATCH && outline == FC_TRUE
+/// Whether a font pattern describes a face text can be drawn from.
+fn is_for_text(pattern: *mut c_void) -> bool {
+    has_flag(pattern, c"outline") && !is_color(pattern)
+}
+
+/// Whether a font pattern describes a face with color glyphs.
+fn is_color(pattern: *mut c_void) -> bool {
+    has_flag(pattern, c"color")
+}
+
+/// Whether a live pattern has a boolean property set.
+fn has_flag(pattern: *mut c_void, object: &CStr) -> bool {
+    let mut value: c_int = FC_FALSE;
+    // SAFETY: pattern is live; value is a live local.
+    let found = unsafe { FcPatternGetBool(pattern, object.as_ptr(), 0, &mut value) };
+    found == RESULT_MATCH && value == FC_TRUE
 }
 
 #[cfg(test)]
